@@ -1,0 +1,35 @@
+[sqlfluff]
+dialect = postgres
+max_line_length = 140
+
+exclude_rules = RF04, LT05, LT02
+
+[sqlfluff:indentation]
+tab_space_size = 4
+indent_unit = space
+
+[sqlfluff:rules:capitalisation.keywords]
+capitalisation_policy = upper
+
+[sqlfluff:rules:capitalisation.types]
+extended_capitalisation_policy = upper
+ignore_words_regex = .*_enum$
+
+[sqlfluff:rules:capitalisation.functions]
+extended_capitalisation_policy = lower
+
+[sqlfluff:rules:capitalisation.literals]
+capitalisation_policy = upper
+
+[sqlfluff:rules:capitalisation.identifiers]
+extended_capitalisation_policy = lower
+
+[sqlfluff:layout:type:data_type]
+spacing_before = align
+align_within = create_table_statement
+align_scope = file
+
+[sqlfluff:layout:type:column_constraint_segment]
+spacing_before = align
+align_within = create_table_statement
+align_scope = file
