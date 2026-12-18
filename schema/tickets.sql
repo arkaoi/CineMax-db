@@ -61,3 +61,7 @@ CREATE INDEX idx_tickets_session ON tickets (session_id);
 CREATE INDEX idx_tickets_viewer ON tickets (viewer_id);
 CREATE INDEX idx_tickets_seat ON tickets (seat_id);
 CREATE INDEX idx_tickets_created ON tickets (created_at);
+
+-- Одновременно у зрителя может быть одна бронь на сеанс.
+CREATE UNIQUE INDEX uq_active_booking ON tickets (session_id, viewer_id)
+    WHERE status = 'booked' AND viewer_id IS NOT NULL;

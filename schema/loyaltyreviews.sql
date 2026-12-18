@@ -52,3 +52,14 @@ CREATE TABLE reviews (
 COMMENT ON TABLE reviews IS 'Отзывы зрителей о фильмах (оценка 1-10)';
 
 CREATE INDEX idx_reviews_film ON reviews (film_id);
+
+-- Одна операция каждого типа на билет. Коррекция по билету возвращает списанные баллы.
+CREATE UNIQUE INDEX uq_loyalty_ticket_operation ON loyalty_transactions (ticket_id, operation);
+ALTER TABLE loyalty_transactions ADD CHECK (ticket_id IS NOT NULL OR operation = 'correction');
+ALTER TABLE tickets ADD CHECK (
+    CASE WHEN payment_method = 'points'
+         THEN points_spent > 0 AND points_spent = ceil(price / 10) AND status <> 'booked'
+         ELSE points_spent = 0 END
+);
+ALTER TABLE reviews ALTER COLUMN ticket_id SET NOT NULL;
+CREATE INDEX idx_reviews_ticket ON reviews(ticket_id);

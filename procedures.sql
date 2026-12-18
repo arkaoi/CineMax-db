@@ -6,7 +6,8 @@ CREATE OR REPLACE FUNCTION check_ticket_sale(
     p_session_id INTEGER,
     p_viewer_id INTEGER,
     p_seat_id INTEGER DEFAULT NULL,
-    p_sale_time TIMESTAMP DEFAULT localtimestamp
+    p_sale_time TIMESTAMP DEFAULT localtimestamp,
+    p_exclude_ticket INTEGER DEFAULT NULL
 )
 RETURNS TEXT AS $$
 DECLARE
@@ -37,6 +38,7 @@ BEGIN
     SELECT count(*) INTO v_taken
       FROM tickets
      WHERE session_id = p_session_id
+       AND ticket_id IS DISTINCT FROM p_exclude_ticket
        AND status <> 'cancelled';
 
     IF v_taken >= v_seats_count THEN
@@ -55,6 +57,7 @@ BEGIN
             SELECT 1
               FROM tickets
              WHERE session_id = p_session_id
+               AND ticket_id IS DISTINCT FROM p_exclude_ticket
                AND seat_id = p_seat_id
                AND status <> 'cancelled'
         ) THEN
@@ -62,7 +65,11 @@ BEGIN
         END IF;
     END IF;
 
-    IF p_viewer_id IS NOT NULL THEN
+    IF p_viewer_id IS NULL AND EXISTS (
+        SELECT FROM films WHERE film_id = v_session.film_id AND age_rating > 0
+    ) THEN
+        v_reasons := v_reasons || 'для проверки возраста укажите зрителя'::TEXT;
+    ELSIF p_viewer_id IS NOT NULL THEN
         SELECT birth_date INTO v_birth_date FROM viewers WHERE viewer_id = p_viewer_id;
 
         IF NOT FOUND THEN
@@ -84,6 +91,7 @@ BEGIN
                 SELECT 1
                   FROM tickets
                  WHERE session_id = p_session_id
+                   AND ticket_id IS DISTINCT FROM p_exclude_ticket
                    AND viewer_id = p_viewer_id
                    AND status = 'booked'
             ) THEN
@@ -98,7 +106,7 @@ BEGIN
 
     RETURN 'нельзя продать: ' || array_to_string(v_reasons, '; ');
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = cinemamax, pg_temp;
 
 
 -- Вердикт проверки перед продажей билета
@@ -111,32 +119,92 @@ AS $$
 BEGIN
     RAISE NOTICE '%', check_ticket_sale(p_session_id, p_viewer_id, p_seat_id);
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = cinemamax, pg_temp;
 
 
--- Триггер на основе проверки
+-- Для загрузки истории отключается только проверка текущего времени вставки.
+CREATE OR REPLACE FUNCTION check_live_ticket() RETURNS TRIGGER LANGUAGE plpgsql SET search_path = cinemamax, pg_temp AS $$
+BEGIN
+    IF NEW.status <> 'cancelled' AND EXISTS (
+        SELECT FROM sessions
+        WHERE session_id = NEW.session_id AND (start_time <= localtimestamp OR status <> 'scheduled')
+    ) THEN
+        RAISE EXCEPTION 'Продажа доступна только на предстоящие сеансы';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS tickets_live ON tickets;
+CREATE TRIGGER tickets_live BEFORE INSERT ON tickets
+    FOR EACH ROW EXECUTE FUNCTION check_live_ticket();
+
 CREATE OR REPLACE FUNCTION trg_check_ticket_sale()
 RETURNS TRIGGER AS $$
 DECLARE
     v_verdict TEXT;
+    v_start TIMESTAMP;
+    v_status session_status_enum;
 BEGIN
-    IF NEW.status = 'cancelled' THEN
-        RETURN NEW;
+    IF TG_OP = 'UPDATE' THEN
+        IF NEW IS NOT DISTINCT FROM OLD THEN RETURN NEW; END IF;
+        IF OLD.status IN ('used','cancelled') OR NEW.ticket_id <> OLD.ticket_id
+           OR NEW.created_at <> OLD.created_at THEN
+            RAISE EXCEPTION 'Нельзя менять закрытый билет, его номер или дату создания';
+        END IF;
+        IF OLD.status = 'paid' AND (
+            NEW.status NOT IN ('used','cancelled') OR
+            (to_jsonb(NEW) - 'status') IS DISTINCT FROM (to_jsonb(OLD) - 'status')
+        ) THEN
+            RAISE EXCEPTION 'Оплаченный билет можно только использовать или отменить';
+        END IF;
+        IF OLD.status = 'booked' AND NEW.status = 'used' THEN
+            RAISE EXCEPTION 'Сначала оплатите бронь';
+        END IF;
     END IF;
 
-    v_verdict := check_ticket_sale(NEW.session_id, NEW.viewer_id, NEW.seat_id, NEW.created_at);
+    SELECT start_time, status INTO STRICT v_start, v_status
+    FROM sessions WHERE session_id = NEW.session_id FOR SHARE;
+    PERFORM FROM seats WHERE seat_id = NEW.seat_id FOR SHARE;
 
+    IF NEW.status = 'cancelled' THEN
+        IF (TG_OP = 'UPDATE' AND (to_jsonb(NEW) - 'status') IS DISTINCT FROM (to_jsonb(OLD) - 'status'))
+           OR (TG_OP = 'INSERT' AND NEW.payment_method = 'points') THEN
+            RAISE EXCEPTION 'Отмену нельзя совмещать с изменением реквизитов или оплатой';
+        END IF;
+        RETURN NEW;
+    END IF;
+    IF NEW.created_at > localtimestamp OR NEW.paid_at > localtimestamp
+       OR NEW.paid_at < NEW.created_at OR NEW.paid_at >= v_start
+       OR (NEW.status = 'booked' AND (NEW.payment_method IS NOT NULL OR NEW.paid_at IS NOT NULL)) THEN
+        RAISE EXCEPTION 'Некорректная дата или состояние оплаты';
+    END IF;
+    IF NEW.status = 'used' THEN
+        IF v_status = 'cancelled' OR v_start > localtimestamp THEN
+            RAISE EXCEPTION 'Сеанс отменён или ещё не начался';
+        END IF;
+        IF TG_OP = 'UPDATE' THEN RETURN NEW; END IF;
+    END IF;
+    IF TG_OP = 'UPDATE' AND v_status <> 'scheduled' THEN
+        RAISE EXCEPTION 'Сеанс недоступен для продажи';
+    END IF;
+    v_verdict := check_ticket_sale(
+        NEW.session_id, NEW.viewer_id, NEW.seat_id,
+        CASE WHEN TG_OP = 'UPDATE' THEN localtimestamp ELSE NEW.created_at END,
+        CASE WHEN TG_OP = 'UPDATE' THEN OLD.ticket_id END
+    );
     IF v_verdict <> 'можно продать' THEN
         RAISE EXCEPTION '%', v_verdict;
     END IF;
-
+    IF NEW.payment_method = 'points' THEN
+        NEW.points_spent := ceil(NEW.price / 10);
+    END IF;
     RETURN NEW;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = cinemamax, pg_temp;
 
 DROP TRIGGER IF EXISTS tickets_check_sale ON tickets;
-CREATE TRIGGER tickets_check_sale
-    BEFORE INSERT ON tickets
+CREATE TRIGGER tickets_check_sale BEFORE INSERT OR UPDATE ON tickets
     FOR EACH ROW EXECUTE FUNCTION trg_check_ticket_sale();
 
 
@@ -159,7 +227,7 @@ RETURNS BOOLEAN AS $$
            AND s.start_time < p_start + make_interval(mins => p_duration_min + 15)
            AND p_start < s.start_time + make_interval(mins => f.duration_min + 15)
     );
-$$ LANGUAGE sql;
+$$ LANGUAGE sql SET search_path = cinemamax, pg_temp;
 
 
 CREATE OR REPLACE PROCEDURE update_schedule(
@@ -186,7 +254,7 @@ BEGIN
     UPDATE sessions
        SET status = 'finished'
      WHERE status = 'scheduled'
-       AND start_time < v_now;
+       AND start_time + make_interval(mins => film_duration_min) <= v_now;
     GET DIAGNOSTICS v_finished = ROW_COUNT;
 
     -- Статистика по фильмам за последние 7 дней
@@ -374,4 +442,4 @@ BEGIN
     RAISE NOTICE 'Итого: завершено %, отменено %, перенесено %, добавлено %',
         v_finished, v_cancelled, v_moved, v_added;
 END;
-$$ LANGUAGE plpgsql;
+$$ LANGUAGE plpgsql SET search_path = cinemamax, pg_temp;

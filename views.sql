@@ -119,21 +119,13 @@ ORDER BY r.rating_no, r.genre_rank;
 --      Если сеансы были распроданы, реальный спрос мог быть выше - это ограничение модели.
 --    - Ожидаемые зрители = min(спрос, вместимость зала);
 --      ожидаемая выручка = зрители * средняя цена билета в этом зале в это время суток.
---    - Распределение: в каждом слоте фильмы сортируются по спросу, залы - по вместимости,
---      и самый востребованный фильм ставится в самый большой зал, второй - во второй и т.д.
---      Для функции min(спрос, вместимость) такое сопоставление отсортированных списков
---      дает максимум суммарного числа зрителей (так как для d1 >= d2 и c1 >= c2:
---      min(d1, c1) + min(d2, c2) >= min(d1, c2) + min(d2, c1)).
---    - Один фильм может стоять в нескольких залах в одном слоте, если его спрос больше
---      вместимости зала: оставшийся спрос переходит на следующий зал (как для блокбастеров).
---      Для простоты остаток считается один раз: фильм занимает максимум 2 зала в слоте.
 --    - current_avg_revenue - сколько в среднем приносил сеанс в этом зале в это время суток,
 --      для сравнения с ожидаемой выручкой.
 --    Пример: SELECT * FROM v_optimal_schedule;
 --            SELECT sum(expected_revenue), sum(current_avg_revenue) FROM v_optimal_schedule;
 DROP VIEW IF EXISTS v_optimal_schedule;
 CREATE VIEW v_optimal_schedule AS
-WITH slot_sessions AS (
+WITH RECURSIVE slot_sessions AS (
     SELECT
         s.session_id,
         s.film_id,
@@ -194,7 +186,7 @@ periods AS (
 period_factor AS (
     SELECT
         ss.period_no,
-        avg(ss.sold) / (SELECT avg(ss2.sold) FROM slot_sessions AS ss2) AS factor
+        avg(ss.sold) / nullif((SELECT avg(ss2.sold) FROM slot_sessions AS ss2), 0) AS factor
     FROM slot_sessions AS ss
     GROUP BY ss.period_no
 ),
@@ -234,71 +226,86 @@ demand AS (
     LEFT JOIN period_factor AS pf ON p.period_no = pf.period_no
 ),
 
--- каждый фильм дает до двух "заявок" на зал в слоте: основной спрос и остаток
--- после самого большого зала
-demand_units AS (
-    SELECT
-        d.film_id,
-        d.period_no,
-        d.demand AS unit_demand,
-        1 AS unit_no
-    FROM demand AS d
-    UNION ALL
-    SELECT
-        d.film_id,
-        d.period_no,
-        d.demand - (SELECT max(rh.seats_count) FROM regular_halls AS rh) AS unit_demand,
-        2 AS unit_no
-    FROM demand AS d
-    WHERE d.demand > (SELECT max(rh.seats_count) FROM regular_halls AS rh)
-),
-
-ranked_demand AS (
-    SELECT
-        du.*,
-        row_number() OVER (PARTITION BY du.period_no ORDER BY du.unit_demand DESC, du.film_id ASC) AS rn
-    FROM demand_units AS du
-),
-
-ranked_halls AS (
-    SELECT
-        rh.*,
-        p.period_no,
-        row_number() OVER (PARTITION BY p.period_no ORDER BY rh.seats_count DESC, rh.hall_id ASC) AS rn
-    FROM regular_halls AS rh
-    CROSS JOIN periods AS p
-),
-
--- средняя цена проданного билета и средняя выручка сеанса в зале по времени суток
-hall_period_stats AS (
-    SELECT
-        ss.hall_id,
-        ss.period_no,
-        sum(ss.revenue) / nullif(sum(ss.sold), 0) AS avg_ticket_price,
-        avg(ss.revenue) AS avg_session_revenue
-    FROM slot_sessions AS ss
+-- Для каждого зала и времени суток считаем фактическую цену билета.
+-- Нет продаж — нет основания прогнозировать выручку этой пары.
+hall_prices AS (
+    SELECT ss.hall_id, ss.period_no,
+           sum(ss.revenue) / nullif(sum(ss.sold), 0) AS price,
+           avg(ss.revenue) AS avg_revenue
+    FROM slot_sessions ss
     GROUP BY ss.hall_id, ss.period_no
+    HAVING sum(ss.sold) > 0
+),
+halls_by_period AS (
+    SELECT h.*, hp.period_no, hp.price, hp.avg_revenue,
+           row_number() OVER (PARTITION BY hp.period_no ORDER BY h.hall_id)::int - 1 AS pos,
+           repeat('0', count(*) OVER (PARTITION BY hp.period_no)::int)::varbit AS empty_mask
+    FROM hall_prices hp JOIN regular_halls h USING (hall_id)
+),
+-- Варианты для каждого фильма — пропустить, занять один зал или два.
+-- Сначала заполняем более дорогой зал, во второй идёт только остаток спроса.
+options AS (
+    SELECT d.period_no, d.film_id, a.hall_id AS first_id, b.hall_id AS second_id,
+           least(d.demand, a.seats_count) AS first_sold,
+           least(d.demand - a.seats_count, b.seats_count) AS second_sold,
+           set_bit(set_bit(a.empty_mask, a.pos, 1), b.pos, 1) AS mask,
+           a.price AS first_price, b.price AS second_price
+    FROM demand d
+    JOIN halls_by_period a USING (period_no)
+    JOIN halls_by_period b ON a.period_no = b.period_no
+        AND (a.price, a.hall_id) > (b.price, b.hall_id) AND d.demand > a.seats_count
+    WHERE d.demand > 0
+    UNION ALL
+    SELECT d.period_no, d.film_id, a.hall_id, NULL, least(d.demand, a.seats_count),
+           NULL, set_bit(a.empty_mask, a.pos, 1), a.price, NULL
+    FROM demand d JOIN halls_by_period a USING (period_no)
+    WHERE d.demand > 0
+    UNION ALL
+    SELECT d.period_no, d.film_id, NULL, NULL, 0, NULL, a.empty_mask, 0, NULL
+    FROM demand d JOIN halls_by_period a USING (period_no)
+    WHERE d.demand > 0 AND a.pos = 0
+),
+choices AS MATERIALIZED (
+    SELECT o.*,
+           dense_rank() OVER (PARTITION BY period_no ORDER BY film_id) AS step,
+           row_number() OVER (ORDER BY period_no, film_id, first_id, second_id) AS choice_id,
+           first_sold * first_price + coalesce(second_sold * second_price, 0) AS revenue
+    FROM options o
+),
+-- Динамическое программирование. После каждого фильма достаточно хранить
+-- лучший вариант для каждого набора занятых залов (64 набора при 6 залах).
+plans(period_no, step, occupied, total, selected) AS (
+    SELECT period_no, 0::bigint, empty_mask, 0::numeric, ARRAY[]::bigint[]
+    FROM halls_by_period WHERE pos = 0
+    UNION ALL
+    (
+        SELECT DISTINCT ON (p.period_no, p.occupied | c.mask)
+               p.period_no, c.step, p.occupied | c.mask,
+               p.total + c.revenue, array_append(p.selected, c.choice_id)
+        FROM plans p
+        JOIN choices c ON c.period_no = p.period_no AND c.step = p.step + 1
+        WHERE (c.mask & ~p.occupied) = c.mask
+        ORDER BY p.period_no, p.occupied | c.mask, p.total + c.revenue DESC, c.choice_id, p.selected
+    )
+),
+best AS (
+    SELECT DISTINCT ON (period_no) period_no, selected
+    FROM plans ORDER BY period_no, step DESC, total DESC, selected
 )
-
 SELECT
     p.time_of_day,
-    rh.hall_number,
-    rh.screen_type,
-    rh.seats_count,
+    h.hall_number,
+    h.screen_type,
+    h.seats_count,
     f.title,
-    round(least(rd.unit_demand, rh.seats_count)) AS expected_viewers,
-    round(100.0 * least(rd.unit_demand, rh.seats_count) / rh.seats_count, 1) AS expected_load_percent,
-    round(least(rd.unit_demand, rh.seats_count) * hps.avg_ticket_price) AS expected_revenue,
-    round(hps.avg_session_revenue) AS current_avg_revenue
-FROM ranked_halls AS rh
-INNER JOIN periods AS p ON rh.period_no = p.period_no
-INNER JOIN ranked_demand AS rd
-    ON
-        rh.period_no = rd.period_no
-        AND rh.rn = rd.rn
-INNER JOIN films AS f ON rd.film_id = f.film_id
-LEFT JOIN hall_period_stats AS hps
-    ON
-        rh.hall_id = hps.hall_id
-        AND rh.period_no = hps.period_no
-ORDER BY rh.period_no ASC, rh.seats_count DESC, rh.hall_number ASC;
+    round(x.sold) AS expected_viewers,
+    round(100.0 * x.sold / h.seats_count, 1) AS expected_load_percent,
+    round(x.sold * h.price) AS expected_revenue,
+    round(h.avg_revenue) AS current_avg_revenue
+FROM best b
+JOIN choices c ON c.period_no = b.period_no AND c.choice_id = ANY (b.selected)
+CROSS JOIN LATERAL (VALUES (c.first_id, c.first_sold), (c.second_id, c.second_sold)) x(hall_id, sold)
+JOIN halls_by_period h ON h.period_no = c.period_no AND h.hall_id = x.hall_id
+JOIN periods p ON p.period_no = c.period_no
+JOIN films f ON f.film_id = c.film_id
+ORDER BY p.period_no, h.seats_count DESC, h.hall_number;

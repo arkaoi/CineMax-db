@@ -12,7 +12,7 @@ TRUNCATE
     schedule_log, sessions, films, genres, seats, halls
 RESTART IDENTITY CASCADE;
 
--- Фиксируем генератор случайных чисел, чтобы данные были одинаковыми при каждом запуске
+-- Фиксируем начальное значение генератора. Результат зависит от времени и порядка обработки строк.
 SELECT setseed(0.42);
 
 
@@ -231,9 +231,16 @@ SELECT
             ELSE 1.0
         END / 10
     ) * 10 AS base_price,
-    CASE WHEN start_time < localtimestamp THEN 'finished' ELSE 'scheduled' END::session_status_enum AS status
+    CASE WHEN start_time + make_interval(mins => (SELECT f.duration_min FROM films f WHERE f.film_id = picked.film_id))
+              <= localtimestamp THEN 'finished' ELSE 'scheduled' END::session_status_enum AS status
 FROM picked
 ORDER BY start_time, hall_id;
+
+-- Для демонстрации отмены оставляем два показа малопопулярного фильма в один день.
+UPDATE sessions
+SET film_id = (SELECT film_id FROM films WHERE title = 'Последний рубеж')
+WHERE hall_id = (SELECT hall_id FROM halls WHERE hall_number = 3)
+  AND start_time::date = current_date + 7 AND start_time::time IN ('19:30', '22:40');
 
 -- Несколько прошедших сеансов были отменены (технические причины)
 UPDATE sessions
@@ -299,7 +306,7 @@ SELECT
     ) AS birth_date,
     '+79' || lpad((100000000 + i * 1733)::TEXT, 9, '0') AS phone,
     CASE WHEN r_mail < 0.7 THEN 'viewer' || i || '@mail.ru' END AS email,
-    localtimestamp - make_interval(days => 40 + (r_reg * 400)::INTEGER) AS registered_at
+    localtimestamp - make_interval(days => 50 + (r_reg * 400)::INTEGER) AS registered_at
 FROM names
 ORDER BY i;
 
@@ -311,15 +318,16 @@ INSERT INTO ticket_types (code, name, price_coef) VALUES
     ('discount', 'льготный', 0.80);
 
 
+-- Приветственные баллы начисляются до первой оплаты.
+INSERT INTO loyalty_transactions (viewer_id, operation, points, created_at)
+SELECT viewer_id, 'correction', 50, registered_at FROM viewers ORDER BY viewer_id;
+
 -- Билеты
 -- Число проданных мест = вместимость * спрос (популярность фильма * время * день недели * зал * новизна).
 -- Центральные места выбираются чаще крайних.
--- Каждому месту сеанса сопоставлен свой зритель, поэтому у зрителя не бывает двух броней на сеанс.
--- Зритель указывается только если ему хватает лет по возрастному рейтингу фильма.
-INSERT INTO tickets (
-    session_id, seat_id, viewer_id, ticket_type_id, status, sales_channel,
-    payment_method, price, created_at, paid_at
-)
+-- Сохраняем проверки мест, возраста и оплаты. Разрешаем исторические продажи
+-- только на время одного атомарного блока с блокировкой таблицы.
+CREATE TEMP TABLE tmp_tickets AS
 WITH session_demand AS (
     SELECT
         s.session_id,
@@ -361,6 +369,8 @@ WITH session_demand AS (
     INNER JOIN tmp_hall_params AS hp ON h.hall_number = hp.hall_number
     INNER JOIN tmp_slots AS sl ON s.start_time::TIME = sl.slot_time
     WHERE s.status <> 'cancelled'
+      -- Резервируем последние два дня для демонстрации отмен и переносов.
+      AND s.start_time::date < current_date + 6
 ),
 
 seat_choice AS (
@@ -385,6 +395,25 @@ seat_choice AS (
     INNER JOIN seats AS st ON sd.hall_id = st.hall_id
 ),
 
+-- Время всех залов разбито на одинаковые непересекающиеся слоты.
+-- В каждом слоте выдаём зрителю не более одного билета на все залы вместе.
+audience AS (
+    SELECT viewer_id, birth_date, junior,
+           row_number() OVER (PARTITION BY junior ORDER BY random()) - 1 AS pos,
+           count(*) OVER (PARTITION BY junior) AS pool_size
+    FROM (
+        SELECT viewer_id, birth_date, birth_date > current_date - INTERVAL '19 years' AS junior
+        FROM viewers
+    ) AS v
+),
+assignments AS (
+    SELECT sc.*,
+           row_number() OVER (PARTITION BY start_time, junior ORDER BY rn, hall_id) - 1 AS pos
+    FROM (
+        SELECT sc.*, (age_rating <= 6 AND rn % 3 = 0) AS junior
+        FROM seat_choice sc WHERE rn <= sold
+    ) sc
+),
 ticket_base AS (
     SELECT
         sc.*,
@@ -394,38 +423,32 @@ ticket_base AS (
         random() AS r_channel,
         random() AS r_type,
         random() AS r_time
-    FROM seat_choice AS sc
-    LEFT JOIN viewers AS v
-        ON
-            v.viewer_id = 1 + (sc.session_id * 53 + sc.rn * 7) % 500
-            AND extract(YEAR FROM age(sc.start_time::DATE, v.birth_date)) >= sc.age_rating
-            AND (sc.session_id * 31 + sc.rn * 17) % 100 < 65
-    WHERE sc.rn <= sc.sold
+    FROM assignments AS sc
+    JOIN audience AS v ON v.junior = sc.junior AND sc.pos < v.pool_size
+      AND v.pos = (sc.pos + floor(extract(epoch FROM sc.start_time) / 600)::BIGINT * 17) % v.pool_size
+      AND extract(YEAR FROM age(sc.start_time::DATE, v.birth_date)) >= sc.age_rating
 ),
 
 ticket_attr AS (
     SELECT
         tb.*,
         CASE
-            WHEN tb.start_time < localtimestamp THEN
+            WHEN tb.start_time <= localtimestamp THEN
                 CASE
                     WHEN tb.r_status < 0.03 THEN 'cancelled'
                     WHEN tb.r_status < 0.08 THEN 'paid'
                     ELSE 'used'
                 END
-            WHEN tb.viewer_id IS NOT NULL AND tb.r_status < 0.25 THEN 'booked'
+            WHEN tb.r_status < 0.25 THEN 'booked'
             ELSE 'paid'
         END::ticket_status_enum AS status,
         CASE
-            WHEN tb.viewer_id IS NOT NULL AND tb.r_channel < 0.75 THEN 'online'
-            WHEN tb.viewer_id IS NULL AND tb.r_channel < 0.30 THEN 'online'
+            WHEN tb.r_channel < 0.75 THEN 'online'
             ELSE 'box_office'
         END::sales_channel_enum AS channel,
         CASE
-            WHEN tb.viewer_age IS NOT NULL AND tb.viewer_age < 14 AND tb.age_rating <= 12 THEN 'child'
-            WHEN tb.viewer_age IS NOT NULL AND (tb.viewer_age <= 21 OR tb.viewer_age >= 60) AND tb.r_type < 0.6 THEN 'discount'
-            WHEN tb.viewer_age IS NULL AND tb.r_type < 0.07 AND tb.age_rating <= 12 THEN 'child'
-            WHEN tb.viewer_age IS NULL AND tb.r_type < 0.15 THEN 'discount'
+            WHEN tb.viewer_age < 14 AND tb.age_rating <= 12 THEN 'child'
+            WHEN (tb.viewer_age <= 21 OR tb.viewer_age >= 60) AND tb.r_type < 0.6 THEN 'discount'
             ELSE 'adult'
         END AS type_code
     FROM ticket_base AS tb
@@ -436,35 +459,60 @@ ticket_time AS (
         ta.*,
         CASE
             -- касса: незадолго до сеанса
-            WHEN ta.channel = 'box_office' AND ta.start_time < localtimestamp
+            WHEN ta.channel = 'box_office' AND ta.start_time <= localtimestamp
                 THEN ta.start_time - make_interval(mins => 10 + (ta.r_time * 180)::INTEGER)
-            WHEN ta.start_time < localtimestamp
+            WHEN ta.start_time <= localtimestamp
                 THEN ta.start_time - make_interval(mins => 60 + (ta.r_time * 10 * 24 * 60)::INTEGER)
             -- будущие сеансы: билет куплен за последние 6 дней
             ELSE localtimestamp - make_interval(mins => 5 + (ta.r_time * 6 * 24 * 60)::INTEGER)
         END AS created_at
     FROM ticket_attr AS ta
+),
+-- Один билет на зрителя оплачиваем из приветственных 50 баллов.
+-- Списание и начисление выполняют те же триггеры, что и при обычной продаже.
+priced AS (
+    SELECT tt.*, tp.ticket_type_id, round(tt.base_price * tp.price_coef) AS price
+    FROM ticket_time AS tt JOIN ticket_types AS tp ON tt.type_code = tp.code
+),
+payment AS (
+    SELECT p.*, (status IN ('paid', 'used') AND channel = 'online' AND price BETWEEN 1 AND 500) AS eligible
+    FROM priced AS p
 )
 
 SELECT
     tt.session_id,
     tt.seat_id,
     tt.viewer_id,
-    tp.ticket_type_id,
+    tt.ticket_type_id,
     tt.status,
-    tt.channel,
+    tt.channel AS sales_channel,
     CASE
         WHEN tt.status = 'booked' THEN NULL
+        WHEN eligible AND row_number() OVER (
+            PARTITION BY viewer_id, eligible ORDER BY created_at, session_id
+        ) = 1 THEN 'points'
         WHEN tt.channel = 'online' THEN 'online'
         WHEN tt.r_channel > 0.8 THEN 'cash'
         ELSE 'card'
     END::payment_method_enum AS payment_method,
-    round(tt.base_price * tp.price_coef) AS price,
+    tt.price,
     tt.created_at,
     CASE WHEN tt.status <> 'booked' THEN tt.created_at + INTERVAL '2 minutes' END AS paid_at
-FROM ticket_time AS tt
-INNER JOIN ticket_types AS tp ON tt.type_code = tp.code
-ORDER BY tt.session_id, tt.rn;
+FROM payment AS tt;
+
+DO $load$
+BEGIN
+    ALTER TABLE tickets DISABLE TRIGGER tickets_live;
+    INSERT INTO tickets (
+        session_id, seat_id, viewer_id, ticket_type_id, status, sales_channel,
+        payment_method, price, created_at, paid_at
+    )
+    SELECT session_id, seat_id, viewer_id, ticket_type_id, status, sales_channel,
+           payment_method, price, created_at, paid_at
+    FROM tmp_tickets ORDER BY session_id, seat_id;
+    ALTER TABLE tickets ENABLE TRIGGER tickets_live;
+END;
+$load$;
 
 
 -- Отзывы
@@ -484,6 +532,7 @@ WITH watched AS (
     INNER JOIN tmp_film_params AS fp ON f.title = fp.title
     WHERE
         t.status = 'used'
+        AND s.status = 'finished'
         AND t.viewer_id IS NOT NULL
     ORDER BY t.viewer_id, s.film_id, s.start_time
 ),
@@ -529,72 +578,6 @@ SELECT
     least(localtimestamp, start_time + make_interval(hours => 3 + (r_time * 72)::INTEGER)) AS created_at
 FROM rated
 ORDER BY created_at;
-
-
--- Программа лояльности
--- 1 балл = 10 рублей. Начисление: 10% стоимости использованного билета (1 балл за каждые 100 руб.).
--- Обмен: билет стоит в баллах цену билета / 10 (округление вверх).
-
--- Приветственные баллы при регистрации
-INSERT INTO loyalty_transactions (viewer_id, operation, points, created_at)
-SELECT
-    viewer_id,
-    'correction' AS operation,
-    50 AS points,
-    registered_at
-FROM viewers
-ORDER BY viewer_id;
-
--- Начисление за просмотры
-INSERT INTO loyalty_transactions (viewer_id, ticket_id, operation, points, created_at)
-SELECT
-    t.viewer_id,
-    t.ticket_id,
-    'accrual' AS operation,
-    floor(t.price / 100)::INTEGER AS points,
-    s.start_time + INTERVAL '3 hours' AS created_at
-FROM tickets AS t
-INNER JOIN sessions AS s ON t.session_id = s.session_id
-WHERE
-    t.status = 'used'
-    AND t.viewer_id IS NOT NULL
-    AND t.price >= 100
-ORDER BY s.start_time, t.ticket_id;
-
--- Обмен баллов на билеты: часть онлайн-билетов оплачена баллами (если на балансе хватает)
-DO $$
-DECLARE
-    r       RECORD;
-    v_cost  INTEGER;
-    v_count INTEGER := 0;
-BEGIN
-    FOR r IN
-        SELECT t.ticket_id, t.viewer_id, t.price, t.created_at
-          FROM tickets t
-         WHERE t.status IN ('paid', 'used')
-           AND t.viewer_id IS NOT NULL
-           AND t.sales_channel = 'online'
-         ORDER BY random()
-         LIMIT 400
-    LOOP
-        v_cost := ceil(r.price / 10);
-
-        IF (SELECT loyalty_points FROM viewers WHERE viewer_id = r.viewer_id) >= v_cost THEN
-            UPDATE tickets
-               SET payment_method = 'points',
-                   points_spent = v_cost
-             WHERE ticket_id = r.ticket_id;
-
-            INSERT INTO loyalty_transactions (viewer_id, ticket_id, operation, points, created_at)
-            VALUES (r.viewer_id, r.ticket_id, 'redemption', -v_cost, r.created_at);
-
-            v_count := v_count + 1;
-        END IF;
-    END LOOP;
-
-    RAISE NOTICE 'Билетов оплачено баллами: %', v_count;
-END;
-$$;
 
 
 -- Попкорн-бар
@@ -701,7 +684,7 @@ ORDER BY order_id, product_id;
 
 
 -- Убираем временные таблицы
-DROP TABLE tmp_hall_params, tmp_film_params, tmp_slots, tmp_products;
+DROP TABLE tmp_tickets, tmp_hall_params, tmp_film_params, tmp_slots, tmp_products;
 
 
 -- Итог: количество строк в таблицах
