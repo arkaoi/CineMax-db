@@ -14,6 +14,9 @@ CREATE TYPE sales_channel_enum AS ENUM ('online', 'box_office');
 -- Способ оплаты
 CREATE TYPE payment_method_enum AS ENUM ('cash', 'card', 'online', 'points');
 
+-- Программа лояльности
+CREATE TYPE loyalty_operation_enum AS ENUM ('accrual', 'redemption', 'correction');
+
 -- Залы и места
 CREATE TABLE halls (
     hall_id      SERIAL           PRIMARY KEY,
@@ -125,3 +128,53 @@ CREATE INDEX idx_tickets_session ON tickets (session_id);
 CREATE INDEX idx_tickets_viewer ON tickets (viewer_id);
 CREATE INDEX idx_tickets_seat ON tickets (seat_id);
 CREATE INDEX idx_tickets_created ON tickets (created_at);
+
+-- Баланс баллов у зрителя
+ALTER TABLE viewers
+    ADD COLUMN loyalty_points INTEGER NOT NULL DEFAULT 0 CHECK (loyalty_points >= 0);
+COMMENT ON TABLE viewers IS 'Зрители (участники программы лояльности)';
+COMMENT ON COLUMN viewers.loyalty_points IS 'Текущий баланс баллов (1 балл = 10 руб.)';
+
+-- Оплата билета баллами
+ALTER TABLE tickets
+    ADD COLUMN points_spent INTEGER NOT NULL DEFAULT 0 CHECK (points_spent >= 0);
+
+ALTER TABLE tickets
+    ADD CONSTRAINT chk_points_need_viewer CHECK (
+        payment_method IS DISTINCT FROM 'points' OR viewer_id IS NOT NULL
+    );
+
+
+-- История начисления и списания баллов
+CREATE TABLE loyalty_transactions (
+    transaction_id SERIAL                 PRIMARY KEY,
+    viewer_id      INTEGER                NOT NULL REFERENCES viewers (viewer_id),
+    ticket_id      INTEGER                REFERENCES tickets (ticket_id),
+    operation      loyalty_operation_enum NOT NULL,
+    points         INTEGER                NOT NULL CHECK (points <> 0),
+    created_at     TIMESTAMP              NOT NULL DEFAULT now(),
+    CONSTRAINT chk_points_sign CHECK (
+        (operation = 'accrual' AND points > 0)
+        OR (operation = 'redemption' AND points < 0)
+         OR operation = 'correction'
+    )
+);
+COMMENT ON TABLE loyalty_transactions IS 'Операции по баллам лояльности';
+
+CREATE INDEX idx_loyalty_viewer ON loyalty_transactions (viewer_id);
+
+
+-- Отзывы
+CREATE TABLE reviews (
+    review_id  SERIAL    PRIMARY KEY,
+    viewer_id  INTEGER   NOT NULL REFERENCES viewers (viewer_id),
+    film_id    INTEGER   NOT NULL REFERENCES films (film_id),
+    ticket_id  INTEGER   REFERENCES tickets (ticket_id),
+    rating     SMALLINT  NOT NULL CHECK (rating BETWEEN 1 AND 10),
+    comment    TEXT,
+    created_at TIMESTAMP NOT NULL DEFAULT now(),
+    CONSTRAINT uq_review_viewer_film UNIQUE (viewer_id, film_id)
+);
+COMMENT ON TABLE reviews IS 'Отзывы зрителей о фильмах (оценка 1-10)';
+
+CREATE INDEX idx_reviews_film ON reviews (film_id);
