@@ -1,0 +1,377 @@
+SET search_path TO cinemamax;
+
+
+-- 1.	Проверка перед продажей билета. Перед продажей билета проверить: есть ли свободные места в зале, не превышает ли возраст зрителя возрастной рейтинг фильма, и нет ли у зрителя активных бронирований на этот сеанс. Вывести "можно продать" или причину отказа.
+CREATE OR REPLACE FUNCTION check_ticket_sale(
+    p_session_id INTEGER,
+    p_viewer_id INTEGER,
+    p_seat_id INTEGER DEFAULT NULL,
+    p_sale_time TIMESTAMP DEFAULT localtimestamp
+)
+RETURNS TEXT AS $$
+DECLARE
+    v_session     sessions%ROWTYPE;
+    v_seats_count INTEGER;
+    v_taken       INTEGER;
+    v_age_rating  SMALLINT;
+    v_title       VARCHAR(200);
+    v_birth_date  DATE;
+    v_age         INTEGER;
+    v_row         SMALLINT;
+    v_seat        SMALLINT;
+    v_reasons     TEXT[] := '{}';
+BEGIN
+    SELECT * INTO v_session FROM sessions WHERE session_id = p_session_id;
+    IF NOT FOUND THEN
+        RETURN 'нельзя продать: сеанс ' || p_session_id || ' не найден';
+    END IF;
+
+    IF v_session.status = 'cancelled' THEN
+        v_reasons := v_reasons || 'сеанс отменен'::TEXT;
+    ELSIF v_session.start_time <= p_sale_time THEN
+        v_reasons := v_reasons || 'сеанс уже начался'::TEXT;
+    END IF;
+
+    SELECT h.seats_count INTO v_seats_count FROM halls h WHERE h.hall_id = v_session.hall_id;
+
+    SELECT count(*) INTO v_taken
+      FROM tickets
+     WHERE session_id = p_session_id
+       AND status <> 'cancelled';
+
+    IF v_taken >= v_seats_count THEN
+        v_reasons := v_reasons || 'в зале нет свободных мест'::TEXT;
+    END IF;
+
+    IF p_seat_id IS NOT NULL THEN
+        SELECT row_number, seat_number INTO v_row, v_seat
+          FROM seats
+         WHERE seat_id = p_seat_id
+           AND hall_id = v_session.hall_id;
+
+        IF NOT FOUND THEN
+            v_reasons := v_reasons || 'место не относится к залу сеанса'::TEXT;
+        ELSIF EXISTS (
+            SELECT 1
+              FROM tickets
+             WHERE session_id = p_session_id
+               AND seat_id = p_seat_id
+               AND status <> 'cancelled'
+        ) THEN
+            v_reasons := v_reasons || format('место (ряд %s, место %s) уже занято', v_row, v_seat);
+        END IF;
+    END IF;
+
+    IF p_viewer_id IS NOT NULL THEN
+        SELECT birth_date INTO v_birth_date FROM viewers WHERE viewer_id = p_viewer_id;
+
+        IF NOT FOUND THEN
+            v_reasons := v_reasons || ('зритель ' || p_viewer_id || ' не найден');
+        ELSE
+            SELECT f.age_rating, f.title INTO v_age_rating, v_title
+              FROM films f
+             WHERE f.film_id = v_session.film_id;
+
+            v_age := extract(YEAR FROM age(v_session.start_time::DATE, v_birth_date))::INTEGER;
+
+            IF v_age < v_age_rating THEN
+                v_reasons := v_reasons || format(
+                    'зрителю %s лет, а фильм "%s" имеет рейтинг %s+', v_age, v_title, v_age_rating
+                );
+            END IF;
+
+            IF EXISTS (
+                SELECT 1
+                  FROM tickets
+                 WHERE session_id = p_session_id
+                   AND viewer_id = p_viewer_id
+                   AND status = 'booked'
+            ) THEN
+                v_reasons := v_reasons || 'у зрителя уже есть активная бронь на этот сеанс'::TEXT;
+            END IF;
+        END IF;
+    END IF;
+
+    IF cardinality(v_reasons) = 0 THEN
+        RETURN 'можно продать';
+    END IF;
+
+    RETURN 'нельзя продать: ' || array_to_string(v_reasons, '; ');
+END;
+$$ LANGUAGE plpgsql;
+
+
+-- Вердикт проверки перед продажей билета
+CREATE OR REPLACE PROCEDURE check_before_ticket_sale(
+    p_session_id INTEGER,
+    p_viewer_id INTEGER,
+    p_seat_id INTEGER DEFAULT NULL
+)
+AS $$
+BEGIN
+    RAISE NOTICE '%', check_ticket_sale(p_session_id, p_viewer_id, p_seat_id);
+END;
+$$ LANGUAGE plpgsql;
+
+
+-- Триггер на основе проверки
+CREATE OR REPLACE FUNCTION trg_check_ticket_sale()
+RETURNS TRIGGER AS $$
+DECLARE
+    v_verdict TEXT;
+BEGIN
+    IF NEW.status = 'cancelled' THEN
+        RETURN NEW;
+    END IF;
+
+    v_verdict := check_ticket_sale(NEW.session_id, NEW.viewer_id, NEW.seat_id, NEW.created_at);
+
+    IF v_verdict <> 'можно продать' THEN
+        RAISE EXCEPTION '%', v_verdict;
+    END IF;
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS tickets_check_sale ON tickets;
+CREATE TRIGGER tickets_check_sale
+    BEFORE INSERT ON tickets
+    FOR EACH ROW EXECUTE FUNCTION trg_check_ticket_sale();
+
+
+-- 2.	Автоматическое управление расписанием. Процедура анализирует продажи билетов за последние 7 дней и автоматически корректирует расписание: добавляет сеансы популярных фильмов, убирает сеансы непопулярных, меняет залы для оптимизации заполняемости.
+
+CREATE OR REPLACE FUNCTION hall_is_free(
+    p_hall_id INTEGER,
+    p_start TIMESTAMP,
+    p_duration_min INTEGER,
+    p_exclude_session INTEGER DEFAULT NULL
+)
+RETURNS BOOLEAN AS $$
+    SELECT NOT EXISTS (
+        SELECT 1
+          FROM sessions s
+          JOIN films f ON f.film_id = s.film_id
+         WHERE s.hall_id = p_hall_id
+           AND s.status <> 'cancelled'
+           AND s.session_id IS DISTINCT FROM p_exclude_session
+           AND s.start_time < p_start + make_interval(mins => p_duration_min + 15)
+           AND p_start < s.start_time + make_interval(mins => f.duration_min + 15)
+    );
+$$ LANGUAGE sql;
+
+
+CREATE OR REPLACE PROCEDURE update_schedule(
+    p_high NUMERIC DEFAULT 0.8,
+    p_low NUMERIC DEFAULT 0.3,
+    p_days INTEGER DEFAULT 7,
+    p_max_per_day INTEGER DEFAULT 4
+)
+AS $$
+DECLARE
+    v_now        TIMESTAMP := localtimestamp;
+    v_until      TIMESTAMP := current_date + p_days + 1;
+    r            RECORD;
+    v_hall_id    INTEGER;
+    v_start      TIMESTAMP;
+    v_price      NUMERIC(8, 2);
+    v_new_id     INTEGER;
+    v_day        DATE;
+    v_finished   INTEGER;
+    v_cancelled  INTEGER := 0;
+    v_moved      INTEGER := 0;
+    v_added      INTEGER := 0;
+BEGIN
+    UPDATE sessions
+       SET status = 'finished'
+     WHERE status = 'scheduled'
+       AND start_time < v_now;
+    GET DIAGNOSTICS v_finished = ROW_COUNT;
+
+    -- Статистика по фильмам за последние 7 дней
+    IF to_regclass('pg_temp.tmp_film_stats') IS NOT NULL THEN
+        DROP TABLE tmp_film_stats;
+    END IF;
+
+    CREATE TEMP TABLE tmp_film_stats AS
+    SELECT sl.film_id,
+           count(*)      AS sessions_count,
+           avg(sl.load)  AS avg_load
+      FROM (
+            SELECT s.session_id,
+                   s.film_id,
+                   count(t.ticket_id)::NUMERIC / h.seats_count AS load
+              FROM sessions s
+              JOIN halls h ON h.hall_id = s.hall_id
+              LEFT JOIN tickets t
+                     ON t.session_id = s.session_id
+                    AND t.status IN ('paid', 'used')
+             WHERE s.status <> 'cancelled'
+               AND s.start_time >= v_now - INTERVAL '7 days'
+               AND s.start_time < v_now
+             GROUP BY s.session_id, s.film_id, h.seats_count
+           ) sl
+     GROUP BY sl.film_id;
+
+    FOR r IN
+        SELECT f.title, fs.avg_load
+          FROM tmp_film_stats fs
+          JOIN films f ON f.film_id = fs.film_id
+         WHERE fs.avg_load >= p_high OR fs.avg_load <= p_low
+         ORDER BY fs.avg_load DESC
+    LOOP
+        RAISE NOTICE '% "%": заполняемость за 7 дней %',
+            CASE WHEN r.avg_load >= p_high THEN 'Популярный' ELSE 'Непопулярный' END,
+            r.title, round(r.avg_load * 100, 1) || '%';
+    END LOOP;
+
+    -- Отмена сеансов непопулярных фильмов
+    FOR r IN
+        SELECT x.session_id, x.film_id, x.hall_id, x.start_time, x.title, x.avg_load
+          FROM (
+                SELECT s.session_id, s.film_id, s.hall_id, s.start_time, f.title, fs.avg_load,
+                       row_number() OVER (
+                           PARTITION BY s.film_id, s.start_time::DATE ORDER BY s.start_time
+                       ) AS rn
+                  FROM sessions s
+                  JOIN films f           ON f.film_id = s.film_id
+                  JOIN tmp_film_stats fs ON fs.film_id = s.film_id
+                 WHERE fs.avg_load <= p_low
+                   AND s.status = 'scheduled'
+                   AND s.start_time >= v_now
+                   AND s.start_time < v_until
+               ) x
+         WHERE x.rn > 1
+           AND NOT EXISTS (
+                SELECT 1 FROM tickets t
+                 WHERE t.session_id = x.session_id
+                   AND t.status <> 'cancelled'
+           )
+         ORDER BY x.start_time
+    LOOP
+        UPDATE sessions SET status = 'cancelled' WHERE session_id = r.session_id;
+
+        INSERT INTO schedule_log (action, session_id, film_id, old_hall_id, reason)
+        VALUES ('cancel', r.session_id, r.film_id, r.hall_id,
+                format('заполняемость за 7 дней %s%%', round(r.avg_load * 100, 1)));
+
+        RAISE NOTICE 'Отменен сеанс % "%" (%)', r.session_id, r.title, to_char(r.start_time, 'DD.MM HH24:MI');
+        v_cancelled := v_cancelled + 1;
+    END LOOP;
+
+    -- Перенос сеансов в более подходящий зал
+    FOR r IN
+        SELECT s.session_id, s.film_id, s.hall_id, s.start_time, f.title, f.duration_min,
+               h.seats_count, h.screen_type, fs.avg_load
+          FROM sessions s
+          JOIN films f           ON f.film_id = s.film_id
+          JOIN halls h           ON h.hall_id = s.hall_id
+          JOIN tmp_film_stats fs ON fs.film_id = s.film_id
+         WHERE (fs.avg_load >= p_high OR fs.avg_load <= p_low)
+           AND s.status = 'scheduled'
+           AND s.start_time >= v_now
+           AND s.start_time < v_until
+           AND NOT EXISTS (
+                SELECT 1 FROM tickets t
+                 WHERE t.session_id = s.session_id
+                   AND t.status <> 'cancelled'
+           )
+         ORDER BY s.start_time
+    LOOP
+        v_hall_id := NULL;
+
+        IF r.avg_load >= p_high THEN
+            SELECT h2.hall_id INTO v_hall_id
+              FROM halls h2
+             WHERE h2.screen_type = r.screen_type
+               AND h2.seats_count > r.seats_count
+               AND hall_is_free(h2.hall_id, r.start_time, r.duration_min, r.session_id)
+             ORDER BY h2.seats_count DESC
+             LIMIT 1;
+        ELSE
+            SELECT h2.hall_id INTO v_hall_id
+              FROM halls h2
+             WHERE h2.screen_type = r.screen_type
+               AND h2.seats_count < r.seats_count
+               AND h2.seats_count >= ceil(r.avg_load * r.seats_count)
+               AND hall_is_free(h2.hall_id, r.start_time, r.duration_min, r.session_id)
+             ORDER BY h2.seats_count
+             LIMIT 1;
+        END IF;
+
+        IF v_hall_id IS NOT NULL THEN
+            UPDATE sessions SET hall_id = v_hall_id WHERE session_id = r.session_id;
+
+            INSERT INTO schedule_log (action, session_id, film_id, old_hall_id, new_hall_id, reason)
+            VALUES ('move_hall', r.session_id, r.film_id, r.hall_id, v_hall_id,
+                    format('заполняемость за 7 дней %s%%', round(r.avg_load * 100, 1)));
+
+            RAISE NOTICE 'Сеанс % "%" (%) перенесен из зала % в зал %',
+                r.session_id, r.title, to_char(r.start_time, 'DD.MM HH24:MI'),
+                (SELECT hall_number FROM halls WHERE hall_id = r.hall_id),
+                (SELECT hall_number FROM halls WHERE hall_id = v_hall_id);
+            v_moved := v_moved + 1;
+        END IF;
+    END LOOP;
+
+    -- Дополнительные сеансы популярных фильмов
+    FOR r IN
+        SELECT fs.film_id, fs.avg_load, f.title, f.duration_min
+          FROM tmp_film_stats fs
+          JOIN films f ON f.film_id = fs.film_id
+         WHERE fs.avg_load >= p_high
+         ORDER BY fs.avg_load DESC
+    LOOP
+        SELECT round(avg(base_price) / 10) * 10 INTO v_price
+          FROM sessions
+         WHERE film_id = r.film_id
+           AND start_time >= v_now - INTERVAL '7 days'
+           AND start_time < v_now;
+
+        FOR i IN 1..p_days LOOP
+            v_day := current_date + i;
+
+            CONTINUE WHEN (
+                SELECT count(*)
+                  FROM sessions
+                 WHERE film_id = r.film_id
+                   AND status = 'scheduled'
+                   AND start_time::DATE = v_day
+            ) >= p_max_per_day;
+
+            -- Слоты с 10:00 до 23:00 через 30 минут; выбираем самый большой зал и время ближе к 19:00
+            v_hall_id := NULL;
+            SELECT h.hall_id, slot INTO v_hall_id, v_start
+              FROM halls h
+             CROSS JOIN generate_series(
+                       v_day + TIME '10:00', v_day + TIME '23:00', INTERVAL '30 minutes'
+                   ) AS slot
+             WHERE hall_is_free(h.hall_id, slot, r.duration_min)
+             ORDER BY h.seats_count DESC,
+                      abs(extract(EPOCH FROM slot::TIME - TIME '19:00'))
+             LIMIT 1;
+
+            IF v_hall_id IS NOT NULL THEN
+                INSERT INTO sessions (film_id, hall_id, start_time, base_price)
+                VALUES (r.film_id, v_hall_id, v_start, v_price)
+                RETURNING session_id INTO v_new_id;
+
+                INSERT INTO schedule_log (action, session_id, film_id, new_hall_id, reason)
+                VALUES ('add', v_new_id, r.film_id, v_hall_id,
+                        format('заполняемость за 7 дней %s%%', round(r.avg_load * 100, 1)));
+
+                RAISE NOTICE 'Добавлен сеанс % "%" (%) в зал %',
+                    v_new_id, r.title, to_char(v_start, 'DD.MM HH24:MI'),
+                    (SELECT hall_number FROM halls WHERE hall_id = v_hall_id);
+                v_added := v_added + 1;
+            END IF;
+        END LOOP;
+    END LOOP;
+
+    DROP TABLE tmp_film_stats;
+
+    RAISE NOTICE 'Итого: завершено %, отменено %, перенесено %, добавлено %',
+        v_finished, v_cancelled, v_moved, v_added;
+END;
+$$ LANGUAGE plpgsql;
