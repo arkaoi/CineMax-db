@@ -38,12 +38,13 @@ INSERT INTO tmp_hall_params VALUES
     (6, 6, 10, 'standard', 'Dolby Digital 5.1', FALSE, 280, 1.0),
     (7, 4, 6, 'standard', 'Dolby Atmos', TRUE, 700, 3.6);
 
-INSERT INTO halls (hall_number, seats_count, screen_type, sound_system)
+INSERT INTO halls (hall_number, seats_count, screen_type, sound_system, opens_at)
 SELECT
     hall_number,
     rows_count * seats_in_row AS seats_count,
     screen_type,
-    sound_system
+    sound_system,
+    CASE WHEN is_vip THEN TIME '16:00' ELSE TIME '00:00' END
 FROM tmp_hall_params
 ORDER BY hall_number;
 
@@ -144,7 +145,7 @@ INNER JOIN genres AS g ON fp.genre = g.name;
 
 -- Сеансы
 -- 5 слотов в день с шагом 3 ч 10 мин (самый длинный фильм + уборка помещаются в слот).
--- VIP-зал работает с 16:20, в будни утром и днем часть обычных залов простаивает.
+-- В VIP-зале первый сеанс в 16:20, в будни утром и днем часть обычных залов простаивает.
 -- Цена зависит от зала, времени и дня недели (пятница вечером и выходные дороже).
 -- Фильм в слот выбирается случайно среди фильмов в прокате, с весом по популярности и новизне.
 CREATE TEMP TABLE tmp_slots (
@@ -174,7 +175,7 @@ WITH slot_grid AS (
     CROSS JOIN generate_series(-35, 7) AS d (d)
     CROSS JOIN tmp_slots AS sl
     WHERE
-        NOT (hp.is_vip AND sl.slot_no <= 2)
+        sl.slot_time >= h.opens_at
         -- в будни утром и днем часть обычных залов не работает
         AND NOT (
             hp.screen_type = 'standard'
@@ -325,8 +326,8 @@ SELECT viewer_id, 'correction', 50, registered_at FROM viewers ORDER BY viewer_i
 -- Билеты
 -- Число проданных мест = вместимость * спрос (популярность фильма * время * день недели * зал * новизна).
 -- Центральные места выбираются чаще крайних.
--- Сохраняем проверки мест, возраста и оплаты. Разрешаем исторические продажи
--- только на время одного атомарного блока с блокировкой таблицы.
+-- Исторические продажи с исходными ценами и датами загружаются одним блоком.
+-- Проверки мест, возраста и баланса действуют и при загрузке.
 CREATE TEMP TABLE tmp_tickets AS
 WITH session_demand AS (
     SELECT
@@ -471,7 +472,7 @@ ticket_time AS (
 -- Один билет на зрителя оплачиваем из приветственных 50 баллов.
 -- Списание и начисление выполняют те же триггеры, что и при обычной продаже.
 priced AS (
-    SELECT tt.*, tp.ticket_type_id, round(tt.base_price * tp.price_coef) AS price
+    SELECT tt.*, tp.ticket_type_id, round(tt.base_price * tp.price_coef, 2) AS price
     FROM ticket_time AS tt JOIN ticket_types AS tp ON tt.type_code = tp.code
 ),
 payment AS (

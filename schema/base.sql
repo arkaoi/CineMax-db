@@ -11,7 +11,8 @@ CREATE TABLE halls (
     hall_number  INTEGER          NOT NULL UNIQUE CHECK (hall_number > 0),
     seats_count  INTEGER          NOT NULL CHECK (seats_count > 0),
     screen_type  screen_type_enum NOT NULL DEFAULT 'standard',
-    sound_system VARCHAR(50)      NOT NULL
+    sound_system VARCHAR(50)      NOT NULL,
+    opens_at     TIME             NOT NULL DEFAULT TIME '00:00'
 );
 COMMENT ON TABLE halls IS 'Кинозалы';
 COMMENT ON COLUMN halls.seats_count IS 'Вместимость зала (должна совпадать с числом строк в seats)';

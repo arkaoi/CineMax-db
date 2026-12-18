@@ -122,21 +122,34 @@ END;
 $$ LANGUAGE plpgsql SET search_path = cinemamax, pg_temp;
 
 
--- Для загрузки истории отключается только проверка текущего времени вставки.
+-- При импорте истории сохраняются исходные цены и даты платежей.
 CREATE OR REPLACE FUNCTION check_live_ticket() RETURNS TRIGGER LANGUAGE plpgsql SET search_path = cinemamax, pg_temp AS $$
 BEGIN
-    IF NEW.status <> 'cancelled' AND EXISTS (
-        SELECT FROM sessions
-        WHERE session_id = NEW.session_id AND (start_time <= localtimestamp OR status <> 'scheduled')
-    ) THEN
-        RAISE EXCEPTION 'Продажа доступна только на предстоящие сеансы';
+    IF TG_OP = 'INSERT' AND NEW.status <> 'cancelled' THEN
+        IF EXISTS (
+            SELECT FROM sessions
+            WHERE session_id = NEW.session_id AND (start_time <= localtimestamp OR status <> 'scheduled')
+        ) THEN
+            RAISE EXCEPTION 'Продажа доступна только на предстоящие сеансы';
+        END IF;
+        IF NEW.price IS DISTINCT FROM (
+            SELECT round(s.base_price * t.price_coef, 2)
+            FROM sessions s CROSS JOIN ticket_types t
+            WHERE s.session_id = NEW.session_id AND t.ticket_type_id = NEW.ticket_type_id
+        ) THEN
+            RAISE EXCEPTION 'Цена билета не соответствует тарифу сеанса';
+        END IF;
+    END IF;
+
+    IF NEW.status = 'paid' AND (TG_OP = 'INSERT' OR OLD.status = 'booked') THEN
+        NEW.paid_at := localtimestamp;
     END IF;
     RETURN NEW;
 END;
 $$;
 
 DROP TRIGGER IF EXISTS tickets_live ON tickets;
-CREATE TRIGGER tickets_live BEFORE INSERT ON tickets
+CREATE TRIGGER tickets_live BEFORE INSERT OR UPDATE OF status ON tickets
     FOR EACH ROW EXECUTE FUNCTION check_live_ticket();
 
 CREATE OR REPLACE FUNCTION trg_check_ticket_sale()
@@ -157,6 +170,11 @@ BEGIN
             (to_jsonb(NEW) - 'status') IS DISTINCT FROM (to_jsonb(OLD) - 'status')
         ) THEN
             RAISE EXCEPTION 'Оплаченный билет можно только использовать или отменить';
+        END IF;
+        IF OLD.status = 'booked' AND
+           (NEW.price, NEW.session_id, NEW.ticket_type_id) IS DISTINCT FROM
+           (OLD.price, OLD.session_id, OLD.ticket_type_id) THEN
+            RAISE EXCEPTION 'Цена, сеанс и тариф брони зафиксированы. Для изменения оформите новую бронь';
         END IF;
         IF OLD.status = 'booked' AND NEW.status = 'used' THEN
             RAISE EXCEPTION 'Сначала оплатите бронь';
@@ -217,7 +235,9 @@ CREATE OR REPLACE FUNCTION hall_is_free(
     p_exclude_session INTEGER DEFAULT NULL
 )
 RETURNS BOOLEAN AS $$
-    SELECT NOT EXISTS (
+    SELECT EXISTS (
+        SELECT FROM halls WHERE hall_id = p_hall_id AND opens_at <= p_start::time
+    ) AND NOT EXISTS (
         SELECT 1
           FROM sessions s
           JOIN films f ON f.film_id = s.film_id

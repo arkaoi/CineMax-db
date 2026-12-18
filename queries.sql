@@ -37,6 +37,7 @@ WITH film_period AS (
         max(start_time)::DATE - min(start_time)::DATE AS days_on_screen
     FROM sessions
     WHERE status <> 'cancelled'
+      AND start_time <= localtimestamp
     GROUP BY film_id
     HAVING max(start_time)::DATE - min(start_time)::DATE > 30
 )

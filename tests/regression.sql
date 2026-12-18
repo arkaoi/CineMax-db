@@ -54,18 +54,37 @@ DECLARE
     child int;
     film int;
     room int;
+    vip int;
     seat int;
     screening int;
     ticket int;
     past_ticket int;
+    payment_time timestamp;
     duration int;
 BEGIN
-    INSERT INTO viewers(full_name, birth_date) VALUES ('Взрослый', current_date - interval '30 years') RETURNING viewer_id INTO adult;
+    INSERT INTO viewers(full_name, birth_date, registered_at)
+    VALUES ('Взрослый', current_date - interval '30 years', localtimestamp - interval '7 days') RETURNING viewer_id INTO adult;
     INSERT INTO viewers(full_name, birth_date) VALUES ('Ребёнок', current_date - interval '10 years') RETURNING viewer_id INTO child;
     SELECT film_id, duration_min INTO STRICT film, duration FROM films WHERE age_rating = 18 ORDER BY film_id LIMIT 1;
     SELECT hall_id, seat_id INTO STRICT room, seat FROM seats ORDER BY seat_id LIMIT 1;
+    SELECT hall_id INTO STRICT vip FROM halls WHERE hall_number = 7;
+    ASSERT NOT hall_is_free(vip, current_date + 45 + time '15:59', duration);
+    ASSERT hall_is_free(vip, current_date + 45 + time '16:00', duration);
+    BEGIN
+        INSERT INTO sessions(film_id, hall_id, start_time, base_price)
+        VALUES (film, vip, current_date + 45 + time '15:59', 400);
+        ASSERT false, 'Сеанс до открытия VIP-зала';
+    EXCEPTION WHEN raise_exception THEN ASSERT SQLERRM LIKE '%до открытия зала%';
+    END;
+    INSERT INTO sessions(film_id, hall_id, start_time, base_price)
+    VALUES (film, vip, current_date + 45 + time '16:00', 400);
     INSERT INTO sessions(film_id, hall_id, start_time, base_price)
         VALUES (film, room, current_date + 45, 400) RETURNING session_id INTO screening;
+    BEGIN
+        UPDATE sessions SET hall_id = vip WHERE session_id = screening;
+        ASSERT false, 'Перенос в закрытый зал';
+    EXCEPTION WHEN raise_exception THEN ASSERT SQLERRM LIKE '%до открытия зала%';
+    END;
     ASSERT check_ticket_sale(screening, NULL, seat) <> 'можно продать';
     ASSERT check_ticket_sale(screening, child, seat) <> 'можно продать';
     ASSERT check_ticket_sale(screening, adult, seat) = 'можно продать';
@@ -83,15 +102,27 @@ BEGIN
     EXCEPTION WHEN exclusion_violation THEN NULL;
     END;
 
-    INSERT INTO tickets(session_id, seat_id, viewer_id, ticket_type_id, sales_channel, price)
-        VALUES (screening, seat, adult, 1, 'online', 400) RETURNING ticket_id INTO ticket;
+    BEGIN
+        INSERT INTO tickets(session_id, seat_id, viewer_id, ticket_type_id, sales_channel, price, status, payment_method)
+        VALUES (screening, seat, adult, 1, 'online', 10, 'paid', 'card');
+        ASSERT false, 'Подмена цены при прямой продаже';
+    EXCEPTION WHEN raise_exception THEN ASSERT SQLERRM LIKE '%не соответствует тарифу%';
+    END;
+    INSERT INTO tickets(session_id, seat_id, viewer_id, ticket_type_id, sales_channel, price, created_at)
+        VALUES (screening, seat, adult, 1, 'online', 400, localtimestamp - interval '4 days') RETURNING ticket_id INTO ticket;
+    BEGIN
+        UPDATE tickets SET price = 10 WHERE ticket_id = ticket;
+        ASSERT false, 'Подмена цены до оплаты';
+    EXCEPTION WHEN raise_exception THEN ASSERT SQLERRM LIKE '%зафиксированы%';
+    END;
     BEGIN
         UPDATE tickets SET viewer_id = child, status = 'paid', paid_at = now(), payment_method = 'card' WHERE ticket_id = ticket;
         ASSERT false, 'Продажа ребёнку на 18+';
     EXCEPTION WHEN raise_exception THEN ASSERT SQLERRM LIKE '%рейтинг 18+%';
     END;
     BEGIN
-        UPDATE sessions SET hall_id = (SELECT max(hall_id) FROM halls) WHERE session_id = screening;
+        UPDATE sessions SET hall_id = (SELECT hall_id FROM halls WHERE hall_number = 2)
+        WHERE session_id = screening;
         ASSERT false, 'Смена зала с бронью';
     EXCEPTION WHEN raise_exception THEN ASSERT SQLERRM LIKE '%действующие билеты%';
     END;
@@ -105,8 +136,26 @@ BEGIN
         ASSERT false, 'Разрешена покупка без баллов';
     EXCEPTION WHEN check_violation THEN NULL;
     END;
-    INSERT INTO loyalty_transactions(viewer_id, operation, points) VALUES (adult, 'correction', 50);
-    UPDATE tickets SET status = 'paid', paid_at = now(), payment_method = 'points' WHERE ticket_id = ticket;
+    INSERT INTO loyalty_transactions(viewer_id, operation, points, created_at)
+    VALUES (adult, 'correction', 50, localtimestamp - interval '1 day');
+    BEGIN
+        UPDATE tickets SET price = 10, status = 'paid', payment_method = 'points' WHERE ticket_id = ticket;
+        ASSERT false, 'Подмена цены при оплате брони';
+    EXCEPTION WHEN raise_exception THEN ASSERT SQLERRM LIKE '%зафиксированы%';
+    END;
+    BEGIN
+        INSERT INTO loyalty_transactions(viewer_id, operation, points, created_at)
+        VALUES (adult, 'correction', -40, localtimestamp - interval '2 days');
+        ASSERT false, 'Списание до начисления';
+    EXCEPTION WHEN check_violation THEN ASSERT SQLERRM LIKE '%На дату операции%';
+    END;
+    -- Для существующей брони сохраняем согласованную цену даже при изменении тарифа.
+    UPDATE sessions SET base_price = 500 WHERE session_id = screening;
+    UPDATE tickets SET status = 'paid', paid_at = localtimestamp - interval '2 days', payment_method = 'points'
+    WHERE ticket_id = ticket;
+    ASSERT (SELECT paid_at = localtimestamp AND points_spent = 40 AND price = 400 FROM tickets WHERE ticket_id = ticket);
+    ASSERT (SELECT created_at = localtimestamp AND points = -40 FROM loyalty_transactions
+            WHERE ticket_id = ticket AND operation = 'redemption');
     ASSERT (SELECT loyalty_points = 10 FROM viewers WHERE viewer_id = adult);
     BEGIN
         UPDATE tickets SET viewer_id = child WHERE ticket_id = ticket;
@@ -120,6 +169,12 @@ BEGIN
     END;
     UPDATE tickets SET status = 'cancelled' WHERE ticket_id = ticket;
     ASSERT (SELECT loyalty_points = 50 FROM viewers WHERE viewer_id = adult);
+    -- Прямая продажа по льготному тарифу, время платежа задаёт сервер.
+    INSERT INTO tickets(session_id, seat_id, viewer_id, ticket_type_id, sales_channel, price, status, payment_method)
+    SELECT screening, seat, adult, ticket_type_id, 'online', 400, 'paid', 'card'
+    FROM ticket_types WHERE code = 'discount' RETURNING paid_at INTO STRICT payment_time;
+    ASSERT payment_time = localtimestamp;
+    UPDATE tickets SET status = 'cancelled' WHERE session_id = screening AND status = 'paid';
     UPDATE sessions SET status = 'cancelled' WHERE session_id = screening;
     BEGIN
         UPDATE tickets SET status = 'paid' WHERE ticket_id = ticket;
@@ -149,6 +204,14 @@ BEGIN
     END;
 END;
 $$;
+
+CALL update_schedule();
+DO $$ BEGIN
+    ASSERT NOT EXISTS (
+        SELECT FROM sessions s JOIN halls h USING (hall_id)
+        WHERE s.status <> 'cancelled' AND s.start_time::time < h.opens_at
+    ), 'Сеанс вне часов работы после изменения расписания';
+END $$;
 ROLLBACK;
 
 -- Контрольная задача. У меньшего зала выше цена, оба фильма помещаются в любой зал.

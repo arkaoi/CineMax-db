@@ -3,6 +3,11 @@ SET search_path TO cinemamax;
 CREATE FUNCTION prepare_session() RETURNS TRIGGER
 LANGUAGE plpgsql SET search_path = cinemamax, pg_temp AS $$
 BEGIN
+    IF NEW.status <> 'cancelled' AND EXISTS (
+        SELECT FROM halls WHERE hall_id = NEW.hall_id AND opens_at > NEW.start_time::time
+    ) THEN
+        RAISE EXCEPTION 'Сеанс не может начаться до открытия зала';
+    END IF;
     SELECT duration_min INTO STRICT NEW.film_duration_min FROM films WHERE film_id = NEW.film_id;
     IF TG_OP = 'UPDATE' AND (
         (OLD.hall_id, OLD.film_id, OLD.start_time) IS DISTINCT FROM
@@ -75,6 +80,18 @@ BEGIN
     END IF;
     -- UPDATE блокирует строку зрителя. CHECK запрещает овердрафт и при одновременных покупках.
     UPDATE viewers SET loyalty_points = loyalty_points + NEW.points WHERE viewer_id = NEW.viewer_id;
+
+    -- При импорте списание может попасть между прежними операциями.
+    -- Под блокировкой зрителя проверяем остаток после каждой операции.
+    IF NEW.points < 0 AND EXISTS (
+        SELECT FROM (
+            SELECT sum(points) OVER (ORDER BY created_at, transaction_id) AS balance
+            FROM loyalty_transactions
+            WHERE viewer_id = NEW.viewer_id
+        ) ledger WHERE balance < 0
+    ) THEN
+        RAISE EXCEPTION 'На дату операции зрителю не хватало баллов' USING ERRCODE = '23514';
+    END IF;
     RETURN NEW;
 END;
 $$;
