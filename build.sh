@@ -7,6 +7,9 @@ cat \
     schema/popcorn_bar.sql \
     schema/schedule_management.sql \
     schema/integrity_triggers.sql \
+    procedures.sql \
+    views.sql \
+    data.sql \
     > cinemamax_full.sql
 
 echo "Готово: cinemamax_full.sql"

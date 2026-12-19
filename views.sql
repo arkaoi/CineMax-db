@@ -107,7 +107,7 @@ ORDER BY r.rating_no, r.genre_rank;
 --
 --    Модель:
 --    - Рассматриваются фильмы в прокате (есть сеансы в расписании) и обычные залы
---      (VIP-зал - отдельный формат, в расчет не берется).
+--      (все залы кинотеатра).
 --    - Спрос фильма в слот (время суток) = среднее число проданных билетов на сеанс фильма
 --      в это время суток за последние 14 дней.
 --      Чтобы новый фильм с 1-2 сеансами не получил случайно завышенную или заниженную оценку,
@@ -116,9 +116,16 @@ ORDER BY r.rating_no, r.genre_rank;
 --        спрос фильма       = (сумма продаж фильма + k * среднее по кинотеатру) / (сеансов + k)
 --        спрос в слот       = (сумма продаж в слоте + k * спрос фильма * коэф. слота) / (сеансов в слоте + k)
 --      Коэффициент слота - насколько это время суток в среднем популярнее остальных.
---      Если сеансы были распроданы, реальный спрос мог быть выше - это ограничение модели.
+--    - Распроданный сеанс (продано 95% мест и больше) показывает не спрос, а только его
+--      нижнюю границу: часть желающих не попала в зал. Для таких сеансов спрос принимается
+--      на 25% выше проданного (demand_est). Это допущение модели, его можно менять.
 --    - Ожидаемые зрители = min(спрос, вместимость зала);
 --      ожидаемая выручка = зрители * средняя цена билета в этом зале в это время суток.
+--    - Распределение: для каждого времени суток ищется точный максимум суммарной выручки.
+--      Цена у залов разная, поэтому простое "большой спрос - в большой зал" не годится.
+--      Динамическое программирование: фильмы добавляются по одному, для каждого набора
+--      занятых залов хранится лучший вариант. Фильм может не получить зал, занять один
+--      или два (во второй идет остаток спроса, который не поместился в первый).
 --    - current_avg_revenue - сколько в среднем приносил сеанс в этом зале в это время суток,
 --      для сравнения с ожидаемой выручкой.
 --    Пример: SELECT * FROM v_optimal_schedule;
@@ -138,8 +145,13 @@ WITH RECURSIVE slot_sessions AS (
             ELSE 4
         END AS period_no,
         count(t.ticket_id) AS sold,
-        coalesce(sum(t.price), 0) AS revenue
+        coalesce(sum(t.price), 0) AS revenue,
+        CASE
+            WHEN count(t.ticket_id) >= 0.95 * h.seats_count THEN count(t.ticket_id) * 1.25
+            ELSE count(t.ticket_id)
+        END AS demand_est
     FROM sessions AS s
+    INNER JOIN halls AS h ON s.hall_id = h.hall_id
     LEFT JOIN tickets AS t
         ON
             s.session_id = t.session_id
@@ -148,7 +160,7 @@ WITH RECURSIVE slot_sessions AS (
         s.status <> 'cancelled'
         AND s.start_time >= localtimestamp - INTERVAL '14 days'
         AND s.start_time < localtimestamp
-    GROUP BY s.session_id, s.film_id, s.hall_id, s.start_time
+    GROUP BY s.session_id, s.film_id, s.hall_id, s.start_time, h.seats_count
 ),
 
 films_on_screen AS (
@@ -166,13 +178,7 @@ regular_halls AS (
         h.seats_count,
         h.screen_type
     FROM halls AS h
-    WHERE EXISTS (
-        SELECT 1
-        FROM seats AS st
-        WHERE
-            st.hall_id = h.hall_id
-            AND NOT st.is_vip
-    )
+    WHERE EXISTS (SELECT 1 FROM seats AS st WHERE st.hall_id = h.hall_id)
 ),
 
 periods AS (
@@ -186,7 +192,7 @@ periods AS (
 period_factor AS (
     SELECT
         ss.period_no,
-        avg(ss.sold) / nullif((SELECT avg(ss2.sold) FROM slot_sessions AS ss2), 0) AS factor
+        avg(ss.demand_est) / nullif((SELECT avg(ss2.demand_est) FROM slot_sessions AS ss2), 0) AS factor
     FROM slot_sessions AS ss
     GROUP BY ss.period_no
 ),
@@ -194,7 +200,7 @@ period_factor AS (
 film_avg AS (
     SELECT
         fos.film_id,
-        (coalesce(sum(ss.sold), 0) + 3 * (SELECT avg(ss2.sold) FROM slot_sessions AS ss2))
+        (coalesce(sum(ss.demand_est), 0) + 3 * (SELECT avg(ss2.demand_est) FROM slot_sessions AS ss2))
         / (count(ss.session_id) + 3) AS avg_sold
     FROM films_on_screen AS fos
     LEFT JOIN slot_sessions AS ss ON fos.film_id = ss.film_id
@@ -205,7 +211,7 @@ film_period AS (
     SELECT
         ss.film_id,
         ss.period_no,
-        sum(ss.sold) AS sum_sold,
+        sum(ss.demand_est) AS sum_sold,
         count(*) AS sessions_count
     FROM slot_sessions AS ss
     GROUP BY ss.film_id, ss.period_no
@@ -273,7 +279,7 @@ choices AS MATERIALIZED (
     FROM options o
 ),
 -- Динамическое программирование. После каждого фильма достаточно хранить
--- лучший вариант для каждого набора занятых залов (64 набора при 6 залах).
+-- лучший вариант для каждого набора занятых залов (128 наборов при 7 залах).
 plans(period_no, step, occupied, total, selected) AS (
     SELECT period_no, 0::bigint, empty_mask, 0::numeric, ARRAY[]::bigint[]
     FROM halls_by_period WHERE pos = 0

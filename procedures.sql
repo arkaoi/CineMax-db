@@ -249,12 +249,15 @@ RETURNS BOOLEAN AS $$
     );
 $$ LANGUAGE sql SET search_path = cinemamax, pg_temp;
 
+DROP PROCEDURE IF EXISTS update_schedule(NUMERIC, NUMERIC, INTEGER, INTEGER);
+DROP PROCEDURE IF EXISTS update_schedule(NUMERIC, NUMERIC, INTEGER, INTEGER, NUMERIC);
 
 CREATE OR REPLACE PROCEDURE update_schedule(
     p_high NUMERIC DEFAULT 0.8,
     p_low NUMERIC DEFAULT 0.3,
     p_days INTEGER DEFAULT 7,
-    p_max_per_day INTEGER DEFAULT 4
+    p_max_per_day INTEGER DEFAULT 4,
+    p_min_sessions INTEGER DEFAULT 3
 )
 AS $$
 DECLARE
@@ -277,19 +280,20 @@ BEGIN
        AND start_time + make_interval(mins => film_duration_min) <= v_now;
     GET DIAGNOSTICS v_finished = ROW_COUNT;
 
-    -- Статистика по фильмам за последние 7 дней
+    -- Статистика по фильмам в прокате за последние 7 дней
     IF to_regclass('pg_temp.tmp_film_stats') IS NOT NULL THEN
         DROP TABLE tmp_film_stats;
     END IF;
 
     CREATE TEMP TABLE tmp_film_stats AS
     SELECT sl.film_id,
-           count(*)      AS sessions_count,
-           avg(sl.load)  AS avg_load
+           count(*)                                    AS sessions_count,
+           sum(sl.sold)::NUMERIC / sum(sl.seats_count) AS avg_load
       FROM (
             SELECT s.session_id,
                    s.film_id,
-                   count(t.ticket_id)::NUMERIC / h.seats_count AS load
+                   h.seats_count,
+                   count(t.ticket_id) AS sold
               FROM sessions s
               JOIN halls h ON h.hall_id = s.hall_id
               LEFT JOIN tickets t
@@ -300,18 +304,27 @@ BEGIN
                AND s.start_time < v_now
              GROUP BY s.session_id, s.film_id, h.seats_count
            ) sl
-     GROUP BY sl.film_id;
+     WHERE EXISTS (
+            SELECT 1
+              FROM sessions s2
+             WHERE s2.film_id = sl.film_id
+               AND s2.status = 'scheduled'
+               AND s2.start_time >= v_now
+               AND s2.start_time < v_until
+           )
+     GROUP BY sl.film_id
+    HAVING count(*) >= p_min_sessions;
 
     FOR r IN
-        SELECT f.title, fs.avg_load
+        SELECT f.title, fs.avg_load, fs.sessions_count
           FROM tmp_film_stats fs
           JOIN films f ON f.film_id = fs.film_id
          WHERE fs.avg_load >= p_high OR fs.avg_load <= p_low
          ORDER BY fs.avg_load DESC
     LOOP
-        RAISE NOTICE '% "%": заполняемость за 7 дней %',
+        RAISE NOTICE '% "%": заполняемость за 7 дней % (сеансов: %)',
             CASE WHEN r.avg_load >= p_high THEN 'Популярный' ELSE 'Непопулярный' END,
-            r.title, round(r.avg_load * 100, 1) || '%';
+            r.title, round(r.avg_load * 100, 1) || '%', r.sessions_count;
     END LOOP;
 
     -- Отмена сеансов непопулярных фильмов
@@ -411,14 +424,19 @@ BEGIN
          WHERE fs.avg_load >= p_high
          ORDER BY fs.avg_load DESC
     LOOP
-        SELECT round(avg(base_price) / 10) * 10 INTO v_price
-          FROM sessions
-         WHERE film_id = r.film_id
-           AND start_time >= v_now - INTERVAL '7 days'
-           AND start_time < v_now;
-
         FOR i IN 1..p_days LOOP
             v_day := current_date + i;
+
+            -- Не больше одного добавленного сеанса фильма в день: повторный запуск ничего не добавит
+            CONTINUE WHEN EXISTS (
+                SELECT 1
+                  FROM schedule_log l
+                  JOIN sessions s ON s.session_id = l.session_id
+                 WHERE l.action = 'add'
+                   AND s.film_id = r.film_id
+                   AND s.status = 'scheduled'
+                   AND s.start_time::DATE = v_day
+            );
 
             CONTINUE WHEN (
                 SELECT count(*)
@@ -428,32 +446,58 @@ BEGIN
                    AND start_time::DATE = v_day
             ) >= p_max_per_day;
 
-            -- Слоты с 10:00 до 23:00 через 30 минут; выбираем самый большой зал и время ближе к 19:00
+            -- Слоты с 10:00 до 23:00 через 10 минут; выбираем самый большой зал и время ближе к 19:00
             v_hall_id := NULL;
             SELECT h.hall_id, slot INTO v_hall_id, v_start
               FROM halls h
              CROSS JOIN generate_series(
-                       v_day + TIME '10:00', v_day + TIME '23:00', INTERVAL '30 minutes'
+                       v_day + TIME '10:00', v_day + TIME '23:00', INTERVAL '10 minutes'
                    ) AS slot
              WHERE hall_is_free(h.hall_id, slot, r.duration_min)
              ORDER BY h.seats_count DESC,
                       abs(extract(EPOCH FROM slot::TIME - TIME '19:00'))
              LIMIT 1;
 
-            IF v_hall_id IS NOT NULL THEN
-                INSERT INTO sessions (film_id, hall_id, start_time, base_price)
-                VALUES (r.film_id, v_hall_id, v_start, v_price)
-                RETURNING session_id INTO v_new_id;
+            CONTINUE WHEN v_hall_id IS NULL;
 
-                INSERT INTO schedule_log (action, session_id, film_id, new_hall_id, reason)
-                VALUES ('add', v_new_id, r.film_id, v_hall_id,
-                        format('заполняемость за 7 дней %s%%', round(r.avg_load * 100, 1)));
+            SELECT round(avg(s.base_price) / 10) * 10 INTO v_price
+              FROM sessions s
+             WHERE s.hall_id = v_hall_id
+               AND s.start_time >= v_now - INTERVAL '28 days'
+               AND s.start_time < v_now
+               AND abs(extract(EPOCH FROM s.start_time::TIME - v_start::TIME)) <= 2 * 3600
+               AND (extract(ISODOW FROM s.start_time) IN (6, 7)
+                    OR (extract(ISODOW FROM s.start_time) = 5 AND s.start_time::TIME >= '17:00'))
+                 = (extract(ISODOW FROM v_start) IN (6, 7)
+                    OR (extract(ISODOW FROM v_start) = 5 AND v_start::TIME >= '17:00'));
 
-                RAISE NOTICE 'Добавлен сеанс % "%" (%) в зал %',
-                    v_new_id, r.title, to_char(v_start, 'DD.MM HH24:MI'),
-                    (SELECT hall_number FROM halls WHERE hall_id = v_hall_id);
-                v_added := v_added + 1;
+            IF v_price IS NULL THEN
+                SELECT round(avg(s.base_price) / 10) * 10 INTO v_price
+                  FROM sessions s
+                 WHERE s.hall_id = v_hall_id
+                   AND abs(extract(EPOCH FROM s.start_time::TIME - v_start::TIME)) <= 2 * 3600;
             END IF;
+
+            IF v_price IS NULL THEN
+                SELECT round(avg(s.base_price) / 10) * 10 INTO v_price
+                  FROM sessions s
+                 WHERE s.hall_id = v_hall_id;
+            END IF;
+
+            CONTINUE WHEN v_price IS NULL;
+
+            INSERT INTO sessions (film_id, hall_id, start_time, base_price)
+            VALUES (r.film_id, v_hall_id, v_start, v_price)
+            RETURNING session_id INTO v_new_id;
+
+            INSERT INTO schedule_log (action, session_id, film_id, new_hall_id, reason)
+            VALUES ('add', v_new_id, r.film_id, v_hall_id,
+                    format('заполняемость за 7 дней %s%%', round(r.avg_load * 100, 1)));
+
+            RAISE NOTICE 'Добавлен сеанс % "%" (%) в зал %, цена %',
+                v_new_id, r.title, to_char(v_start, 'DD.MM HH24:MI'),
+                (SELECT hall_number FROM halls WHERE hall_id = v_hall_id), v_price;
+            v_added := v_added + 1;
         END LOOP;
     END LOOP;
 

@@ -23,7 +23,6 @@ CREATE TABLE seats (
     hall_id     INTEGER  NOT NULL REFERENCES halls (hall_id) ON DELETE CASCADE,
     row_number  SMALLINT NOT NULL CHECK (row_number > 0),
     seat_number SMALLINT NOT NULL CHECK (seat_number > 0),
-    is_vip      BOOLEAN  NOT NULL DEFAULT FALSE,
     CONSTRAINT uq_seat_in_hall UNIQUE (hall_id, row_number, seat_number)
 );
 COMMENT ON TABLE seats IS 'Места в залах (ряд, номер)';

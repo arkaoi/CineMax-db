@@ -17,43 +17,41 @@ SELECT setseed(0.42);
 
 
 -- Залы
--- Зал 7 - VIP: мало мест, все места VIP, работает только с 16:00
+-- Типы экранов из задания: обычный, IMAX, 4DX. Залы отличаются вместимостью и ценой.
+-- attractiveness - насколько формат зала привлекает зрителей (IMAX чуть популярнее)
 CREATE TEMP TABLE tmp_hall_params (
-    hall_number  INTEGER,
-    rows_count   INTEGER,
-    seats_in_row INTEGER,
-    screen_type  screen_type_enum,
-    sound_system VARCHAR(50),
-    is_vip       BOOLEAN,
-    base_price   NUMERIC,
-    demand       NUMERIC
+    hall_number    INTEGER,
+    rows_count     INTEGER,
+    seats_in_row   INTEGER,
+    screen_type    screen_type_enum,
+    sound_system   VARCHAR(50),
+    base_price     NUMERIC,
+    attractiveness NUMERIC
 );
 
 INSERT INTO tmp_hall_params VALUES
-    (1, 10, 12, 'IMAX', 'Dolby Atmos', FALSE, 500, 1.15),
-    (2, 5, 10, '4DX', 'DTS:X', FALSE, 550, 1.0),
-    (3, 10, 10, 'standard', 'Dolby Atmos', FALSE, 320, 1.0),
-    (4, 8, 10, 'standard', 'Dolby Digital 7.1', FALSE, 300, 1.0),
-    (5, 7, 10, 'standard', 'Dolby Digital 7.1', FALSE, 300, 1.0),
-    (6, 6, 10, 'standard', 'Dolby Digital 5.1', FALSE, 280, 1.0),
-    (7, 4, 6, 'standard', 'Dolby Atmos', TRUE, 700, 3.6);
+    (1, 10, 12, 'IMAX', 'Dolby Atmos', 500, 1.15),
+    (2, 5, 10, '4DX', 'DTS:X', 550, 1.0),
+    (3, 10, 10, 'standard', 'Dolby Atmos', 320, 1.0),
+    (4, 8, 10, 'standard', 'Dolby Digital 7.1', 300, 1.0),
+    (5, 7, 10, 'standard', 'Dolby Digital 7.1', 300, 1.0),
+    (6, 6, 10, 'standard', 'Dolby Digital 5.1', 280, 1.0),
+    (7, 4, 8, 'standard', 'Dolby Digital 5.1', 260, 1.0);
 
-INSERT INTO halls (hall_number, seats_count, screen_type, sound_system, opens_at)
+INSERT INTO halls (hall_number, seats_count, screen_type, sound_system)
 SELECT
     hall_number,
     rows_count * seats_in_row AS seats_count,
     screen_type,
-    sound_system,
-    CASE WHEN is_vip THEN TIME '16:00' ELSE TIME '00:00' END
+    sound_system
 FROM tmp_hall_params
 ORDER BY hall_number;
 
-INSERT INTO seats (hall_id, row_number, seat_number, is_vip)
+INSERT INTO seats (hall_id, row_number, seat_number)
 SELECT
     h.hall_id,
     r.r,
-    s.s,
-    hp.is_vip
+    s.s
 FROM halls AS h
 INNER JOIN tmp_hall_params AS hp ON h.hall_number = hp.hall_number
 CROSS JOIN LATERAL generate_series(1, hp.rows_count) AS r (r)
@@ -84,7 +82,7 @@ CREATE TEMP TABLE tmp_film_params (
 
 INSERT INTO tmp_film_params VALUES
     ('Звездный десант: Возвращение', 'Фантастика', 142, 12, 1.00, 7.8, -20, 45),
-    ('Последний рубеж', 'Боевик', 128, 16, 0.30, 3.6, -38, 80),
+    ('Последний рубеж', 'Боевик', 128, 16, 0.20, 3.6, -38, 80),
     ('Тайна старого маяка', 'Детектив', 112, 12, 0.60, 7.2, -30, 40),
     ('Пингвины в городе', 'Мультфильм', 88, 0, 0.80, 7.5, -25, 40),
     ('Холодное сердце тайги', 'Приключения', 118, 6, 0.55, 6.8, -45, 35),
@@ -145,7 +143,7 @@ INNER JOIN genres AS g ON fp.genre = g.name;
 
 -- Сеансы
 -- 5 слотов в день с шагом 3 ч 10 мин (самый длинный фильм + уборка помещаются в слот).
--- В VIP-зале первый сеанс в 16:20, в будни утром и днем часть обычных залов простаивает.
+-- В будни утром и днем часть обычных залов простаивает.
 -- Цена зависит от зала, времени и дня недели (пятница вечером и выходные дороже).
 -- Фильм в слот выбирается случайно среди фильмов в прокате, с весом по популярности и новизне.
 CREATE TEMP TABLE tmp_slots (
@@ -324,7 +322,9 @@ INSERT INTO loyalty_transactions (viewer_id, operation, points, created_at)
 SELECT viewer_id, 'correction', 50, registered_at FROM viewers ORDER BY viewer_id;
 
 -- Билеты
--- Число проданных мест = вместимость * спрос (популярность фильма * время * день недели * зал * новизна).
+-- Спрос считается в зрителях, а не в долях зала: сколько людей хотят попасть на сеанс
+-- = 120 * популярность фильма * время * день недели * формат зала * новизна * случайный разброс.
+-- Продано = min(спрос, вместимость), поэтому маленькие залы заполняются чаще больших.
 -- Центральные места выбираются чаще крайних.
 -- Исторические продажи с исходными ценами и датами загружаются одним блоком.
 -- Проверки мест, возраста и баланса действуют и при загрузке.
@@ -339,29 +339,26 @@ WITH session_demand AS (
         h.seats_count,
         hp.rows_count,
         hp.seats_in_row,
-        least(
-            h.seats_count,
-            round(
-                h.seats_count
-                * least(
-                    1.0,
-                    fp.popularity
-                    * sl.demand
-                    * hp.demand
-                    * CASE
-                        WHEN extract(ISODOW FROM s.start_time) IN (6, 7) THEN 1.25
-                        WHEN extract(ISODOW FROM s.start_time) = 5 AND s.start_time::TIME >= '17:00' THEN 1.2
-                        ELSE 1.0
-                    END
-                    * greatest(0.6, least(1.2, 1.2 - 0.012 * (s.start_time::DATE - f.premiere_date)))
-                    * (0.8 + 0.4 * random())
-                )
-                -- будущие сеансы раскуплены частично: чем дальше сеанс, тем меньше продано
+        round(
+            least(
+                h.seats_count,
+                120
+                * fp.popularity
+                * sl.demand
+                * hp.attractiveness
                 * CASE
-                    WHEN s.start_time < localtimestamp THEN 1.0
-                    ELSE greatest(0.1, 0.7 - 0.1 * (s.start_time::DATE - current_date))
+                    WHEN extract(ISODOW FROM s.start_time) IN (6, 7) THEN 1.25
+                    WHEN extract(ISODOW FROM s.start_time) = 5 AND s.start_time::TIME >= '17:00' THEN 1.2
+                    ELSE 1.0
                 END
+                * greatest(0.6, least(1.2, 1.2 - 0.012 * (s.start_time::DATE - f.premiere_date)))
+                * (0.8 + 0.4 * random())
             )
+            -- будущие сеансы раскуплены частично: чем дальше сеанс, тем меньше продано
+            * CASE
+                WHEN s.start_time < localtimestamp THEN 1.0
+                ELSE greatest(0.1, 0.7 - 0.1 * (s.start_time::DATE - current_date))
+            END
         )::INTEGER AS sold
     FROM sessions AS s
     INNER JOIN films AS f ON s.film_id = f.film_id

@@ -56,6 +56,7 @@ ORDER BY avg_rating;
 
 
 -- 3.	Найти дни недели, когда кинотеатр посещают чаще всего. Вывести день недели и среднее количество зрителей.
+--    Берутся только полностью прошедшие дни: сегодняшний еще не закончился и занизил бы среднее.
 WITH daily_viewers AS (
     SELECT
         s.start_time::DATE AS show_date,
@@ -67,7 +68,7 @@ WITH daily_viewers AS (
             AND t.status = 'used'
     WHERE
         s.status <> 'cancelled'
-        AND s.start_time < localtimestamp
+        AND s.start_time < current_date
     GROUP BY s.start_time::DATE
 )
 
