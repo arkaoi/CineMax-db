@@ -62,4 +62,4 @@ ALTER TABLE tickets ADD CHECK (
          ELSE points_spent = 0 END
 );
 ALTER TABLE reviews ALTER COLUMN ticket_id SET NOT NULL;
-CREATE INDEX idx_reviews_ticket ON reviews(ticket_id);
+CREATE INDEX idx_reviews_ticket ON reviews (ticket_id);

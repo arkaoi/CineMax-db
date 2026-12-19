@@ -8,14 +8,22 @@ CREATE TYPE screen_type_enum AS ENUM ('standard', 'IMAX', '4DX');
 -- Залы и места
 CREATE TABLE halls (
     hall_id      SERIAL           PRIMARY KEY,
-    hall_number  INTEGER          NOT NULL UNIQUE CHECK (hall_number > 0),
+    hall_number  INTEGER          NOT NULL UNIQUE               CHECK (hall_number > 0),
     seats_count  INTEGER          NOT NULL CHECK (seats_count > 0),
     screen_type  screen_type_enum NOT NULL DEFAULT 'standard',
     sound_system VARCHAR(50)      NOT NULL,
-    opens_at     TIME             NOT NULL DEFAULT TIME '00:00'
+    opens_at     TIME             NOT NULL DEFAULT TIME '06:00' CHECK (opens_at >= TIME '06:00')
 );
 COMMENT ON TABLE halls IS 'Кинозалы';
 COMMENT ON COLUMN halls.seats_count IS 'Вместимость зала (должна совпадать с числом строк в seats)';
+COMMENT ON COLUMN halls.opens_at IS 'Время открытия зала в рабочем дне кинотеатра (06:00 - 06:00 следующих суток)';
+
+CREATE FUNCTION hall_is_open(p_hall_id INTEGER, p_start TIMESTAMP)
+RETURNS BOOLEAN AS $$
+    SELECT p_start::TIME - INTERVAL '6 hours' >= opens_at - INTERVAL '6 hours'
+    FROM halls
+    WHERE hall_id = p_hall_id;
+$$ LANGUAGE sql STABLE SET search_path = cinemamax, pg_temp;
 
 -- Схема мест в зале
 CREATE TABLE seats (

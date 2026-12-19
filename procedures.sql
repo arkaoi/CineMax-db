@@ -235,9 +235,7 @@ CREATE OR REPLACE FUNCTION hall_is_free(
     p_exclude_session INTEGER DEFAULT NULL
 )
 RETURNS BOOLEAN AS $$
-    SELECT EXISTS (
-        SELECT FROM halls WHERE hall_id = p_hall_id AND opens_at <= p_start::time
-    ) AND NOT EXISTS (
+    SELECT coalesce(hall_is_open(p_hall_id, p_start), FALSE) AND NOT EXISTS (
         SELECT 1
           FROM sessions s
           JOIN films f ON f.film_id = s.film_id

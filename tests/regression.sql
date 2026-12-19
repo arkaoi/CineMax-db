@@ -55,6 +55,7 @@ DECLARE
     film int;
     room int;
     late_hall int;
+    daytime_show int;
     seat int;
     screening int;
     ticket int;
@@ -71,6 +72,13 @@ BEGIN
     SELECT hall_id INTO STRICT late_hall FROM halls WHERE hall_number = 7;
     ASSERT NOT hall_is_free(late_hall, current_date + 45 + time '15:59', duration);
     ASSERT hall_is_free(late_hall, current_date + 45 + time '16:00', duration);
+    -- Ночной сеанс после полуночи относится к вечеру предыдущего дня и разрешен
+    ASSERT hall_is_open(late_hall, current_date + 46 + time '00:30');
+    ASSERT hall_is_open(late_hall, current_date + 46 + time '05:59');
+    ASSERT NOT hall_is_open(late_hall, current_date + 46 + time '06:00');
+    ASSERT NOT hall_is_open(late_hall, current_date + 46 + time '10:00');
+    INSERT INTO sessions(film_id, hall_id, start_time, base_price)
+    VALUES (film, late_hall, current_date + 46 + time '00:30', 400);
     BEGIN
         INSERT INTO sessions(film_id, hall_id, start_time, base_price)
         VALUES (film, late_hall, current_date + 45 + time '15:59', 400);
@@ -81,11 +89,15 @@ BEGIN
     VALUES (film, late_hall, current_date + 45 + time '16:00', 400);
     INSERT INTO sessions(film_id, hall_id, start_time, base_price)
         VALUES (film, room, current_date + 45, 400) RETURNING session_id INTO screening;
+    -- Дневной сеанс нельзя перенести в зал, который открывается в 16:00
+    INSERT INTO sessions(film_id, hall_id, start_time, base_price)
+        VALUES (film, room, current_date + 45 + time '10:00', 400) RETURNING session_id INTO daytime_show;
     BEGIN
-        UPDATE sessions SET hall_id = late_hall WHERE session_id = screening;
+        UPDATE sessions SET hall_id = late_hall WHERE session_id = daytime_show;
         ASSERT false, 'Перенос в закрытый зал';
     EXCEPTION WHEN raise_exception THEN ASSERT SQLERRM LIKE '%до открытия зала%';
     END;
+    DELETE FROM sessions WHERE session_id = daytime_show;
     ASSERT check_ticket_sale(screening, NULL, seat) <> 'можно продать';
     ASSERT check_ticket_sale(screening, child, seat) <> 'можно продать';
     ASSERT check_ticket_sale(screening, adult, seat) = 'можно продать';
@@ -210,7 +222,7 @@ CALL update_schedule();
 DO $$ BEGIN
     ASSERT NOT EXISTS (
         SELECT FROM sessions s JOIN halls h USING (hall_id)
-        WHERE s.status <> 'cancelled' AND s.start_time::time < h.opens_at
+        WHERE s.status <> 'cancelled' AND NOT hall_is_open(s.hall_id, s.start_time)
     ), 'Сеанс вне часов работы после изменения расписания';
 END $$;
 ROLLBACK;

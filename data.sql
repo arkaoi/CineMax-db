@@ -36,16 +36,17 @@ INSERT INTO tmp_hall_params VALUES
     (4, 8, 10, 'standard', 'Dolby Digital 7.1', 300, 1.0),
     (5, 7, 10, 'standard', 'Dolby Digital 7.1', 300, 1.0),
     (6, 6, 10, 'standard', 'Dolby Digital 5.1', 280, 1.0),
-    (7, 4, 8, 'standard', 'Dolby Digital 5.1', 260, 1.0);
+    (7, 4, 7, 'standard', 'Dolby Digital 5.1', 260, 1.0);
 
--- Малый зал 7 работает только по вечерам: открывается в 16:00
+-- Малый зал 7 работает только по вечерам: открывается в 16:00 (ночные сеансы после полуночи
+-- допускаются, см. hall_is_open). Остальные залы открыты весь рабочий день, с 06:00.
 INSERT INTO halls (hall_number, seats_count, screen_type, sound_system, opens_at)
 SELECT
     hall_number,
     rows_count * seats_in_row AS seats_count,
     screen_type,
     sound_system,
-    CASE WHEN hall_number = 7 THEN TIME '16:00' ELSE TIME '00:00' END AS opens_at
+    CASE WHEN hall_number = 7 THEN TIME '16:00' ELSE TIME '06:00' END AS opens_at
 FROM tmp_hall_params
 ORDER BY hall_number;
 
@@ -175,7 +176,7 @@ WITH slot_grid AS (
     CROSS JOIN generate_series(-35, 7) AS d (d)
     CROSS JOIN tmp_slots AS sl
     WHERE
-        sl.slot_time >= h.opens_at
+        hall_is_open(h.hall_id, current_date + d.d + sl.slot_time)
         -- в будни утром и днем часть обычных залов не работает
         AND NOT (
             hp.screen_type = 'standard'
@@ -236,31 +237,6 @@ SELECT
               <= localtimestamp THEN 'finished' ELSE 'scheduled' END::session_status_enum AS status
 FROM picked
 ORDER BY start_time, hall_id;
-
--- Демонстрационные ситуации для update_schedule. На последние два дня билеты не продаются
--- (см. генерацию билетов), поэтому эти сеансы можно отменить или перенести.
--- 1) Отмена и перенос в меньший зал: два показа малопопулярного фильма в один день в зале 3
---    (100 мест). Второй показ отменяется, а для первого освобождаем малый зал 7 (32 места).
-UPDATE sessions
-SET film_id = (SELECT film_id FROM films WHERE title = 'Последний рубеж')
-WHERE hall_id = (SELECT hall_id FROM halls WHERE hall_number = 3)
-  AND start_time::date = current_date + 7 AND start_time::time IN ('19:30', '22:40');
-
-DELETE FROM sessions
-WHERE hall_id = (SELECT hall_id FROM halls WHERE hall_number = 7)
-  AND start_time = current_date + 7 + TIME '19:30';
-
--- 2) Перенос в больший зал: в 19:30 освобождаем зал 3 (100 мест), а в зале 6 (60 мест)
---    в это время ставим фильм с высоким спросом. Если по продажам он окажется популярным,
---    процедура перенесет его в зал 3; иначе туда переедет другой популярный сеанс.
-UPDATE sessions
-SET film_id = (SELECT film_id FROM films WHERE title = 'Звездный десант: Возвращение')
-WHERE hall_id = (SELECT hall_id FROM halls WHERE hall_number = 6)
-  AND start_time = current_date + 6 + TIME '19:30';
-
-DELETE FROM sessions
-WHERE hall_id = (SELECT hall_id FROM halls WHERE hall_number = 3)
-  AND start_time = current_date + 6 + TIME '19:30';
 
 -- Несколько прошедших сеансов были отменены (технические причины)
 UPDATE sessions
@@ -532,6 +508,62 @@ BEGIN
     ALTER TABLE tickets ENABLE TRIGGER tickets_live;
 END;
 $load$;
+
+-- Демонстрационные ситуации для update_schedule.
+-- На последние два дня билеты не продаются (см. генерацию билетов), поэтому эти сеансы
+-- можно отменить или перенести. Фильмы выбираются по фактическим продажам за 7 дней,
+-- по тем же правилам, что использует процедура (взвешенная заполняемость, от 3 сеансов,
+-- фильм еще в прокате): самый популярный и самый непопулярный.
+-- 1) Перенос в больший зал: через 6 дней в 19:30 освобождаем зал 3 (100 мест),
+--    а в зале 6 (60 мест) в это время ставим самый популярный фильм.
+-- 2) Отмена: через 7 дней два показа самого непопулярного фильма в зале 3 (19:30 и 22:40),
+--    лишний процедура отменит. Для оставшегося освобождаем малый зал 7 (перенос в меньший зал).
+DO $demo$
+DECLARE
+    v_popular   INTEGER;
+    v_unpopular INTEGER;
+BEGIN
+    CREATE TEMP TABLE tmp_demo_stats ON COMMIT DROP AS
+    SELECT x.film_id, sum(x.sold)::NUMERIC / sum(x.seats_count) AS load
+    FROM (
+        SELECT s.session_id, s.film_id, h.seats_count, count(t.ticket_id) AS sold
+        FROM sessions AS s
+        INNER JOIN halls AS h ON s.hall_id = h.hall_id
+        LEFT JOIN tickets AS t ON s.session_id = t.session_id AND t.status IN ('paid', 'used')
+        WHERE
+            s.status <> 'cancelled'
+            AND s.start_time >= localtimestamp - INTERVAL '7 days'
+            AND s.start_time < localtimestamp
+        GROUP BY s.session_id, s.film_id, h.seats_count
+    ) AS x
+    WHERE EXISTS (
+        SELECT FROM sessions AS s2
+        WHERE s2.film_id = x.film_id AND s2.status = 'scheduled' AND s2.start_time >= localtimestamp
+    )
+    GROUP BY x.film_id
+    HAVING count(*) >= 3;
+
+    SELECT film_id INTO v_popular FROM tmp_demo_stats ORDER BY load DESC, film_id LIMIT 1;
+    SELECT film_id INTO v_unpopular FROM tmp_demo_stats
+    WHERE film_id <> v_popular ORDER BY load, film_id LIMIT 1;
+
+    UPDATE sessions SET film_id = v_popular
+    WHERE hall_id = (SELECT hall_id FROM halls WHERE hall_number = 6)
+      AND start_time = current_date + 6 + TIME '19:30';
+    DELETE FROM sessions
+    WHERE hall_id = (SELECT hall_id FROM halls WHERE hall_number = 3)
+      AND start_time = current_date + 6 + TIME '19:30';
+
+    UPDATE sessions SET film_id = v_unpopular
+    WHERE hall_id = (SELECT hall_id FROM halls WHERE hall_number = 3)
+      AND start_time IN (current_date + 7 + TIME '19:30', current_date + 7 + TIME '22:40');
+    DELETE FROM sessions
+    WHERE hall_id = (SELECT hall_id FROM halls WHERE hall_number = 7)
+      AND start_time = current_date + 7 + TIME '19:30';
+
+    DROP TABLE tmp_demo_stats;
+END;
+$demo$;
 
 
 -- Отзывы
