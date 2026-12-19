@@ -54,7 +54,7 @@ DECLARE
     child int;
     film int;
     room int;
-    vip int;
+    late_hall int;
     seat int;
     screening int;
     ticket int;
@@ -67,21 +67,22 @@ BEGIN
     INSERT INTO viewers(full_name, birth_date) VALUES ('Ребёнок', current_date - interval '10 years') RETURNING viewer_id INTO child;
     SELECT film_id, duration_min INTO STRICT film, duration FROM films WHERE age_rating = 18 ORDER BY film_id LIMIT 1;
     SELECT hall_id, seat_id INTO STRICT room, seat FROM seats ORDER BY seat_id LIMIT 1;
-    SELECT hall_id INTO STRICT vip FROM halls WHERE hall_number = 7;
-    ASSERT NOT hall_is_free(vip, current_date + 45 + time '15:59', duration);
-    ASSERT hall_is_free(vip, current_date + 45 + time '16:00', duration);
+    -- Малый зал 7 открывается в 16:00
+    SELECT hall_id INTO STRICT late_hall FROM halls WHERE hall_number = 7;
+    ASSERT NOT hall_is_free(late_hall, current_date + 45 + time '15:59', duration);
+    ASSERT hall_is_free(late_hall, current_date + 45 + time '16:00', duration);
     BEGIN
         INSERT INTO sessions(film_id, hall_id, start_time, base_price)
-        VALUES (film, vip, current_date + 45 + time '15:59', 400);
-        ASSERT false, 'Сеанс до открытия VIP-зала';
+        VALUES (film, late_hall, current_date + 45 + time '15:59', 400);
+        ASSERT false, 'Сеанс до открытия зала';
     EXCEPTION WHEN raise_exception THEN ASSERT SQLERRM LIKE '%до открытия зала%';
     END;
     INSERT INTO sessions(film_id, hall_id, start_time, base_price)
-    VALUES (film, vip, current_date + 45 + time '16:00', 400);
+    VALUES (film, late_hall, current_date + 45 + time '16:00', 400);
     INSERT INTO sessions(film_id, hall_id, start_time, base_price)
         VALUES (film, room, current_date + 45, 400) RETURNING session_id INTO screening;
     BEGIN
-        UPDATE sessions SET hall_id = vip WHERE session_id = screening;
+        UPDATE sessions SET hall_id = late_hall WHERE session_id = screening;
         ASSERT false, 'Перенос в закрытый зал';
     EXCEPTION WHEN raise_exception THEN ASSERT SQLERRM LIKE '%до открытия зала%';
     END;
@@ -212,6 +213,60 @@ DO $$ BEGIN
         WHERE s.status <> 'cancelled' AND s.start_time::time < h.opens_at
     ), 'Сеанс вне часов работы после изменения расписания';
 END $$;
+ROLLBACK;
+
+-- Процедура управления расписанием.
+BEGIN;
+SET LOCAL search_path TO cinemamax;
+SET LOCAL plpgsql.check_asserts = on;
+SET LOCAL client_min_messages = warning;
+
+-- Фильмы, сошедшие с проката к моменту запуска: у них нет будущих сеансов
+CREATE TEMP TABLE off_screen ON COMMIT DROP AS
+SELECT f.film_id FROM films f
+WHERE NOT EXISTS (
+    SELECT FROM sessions s WHERE s.film_id = f.film_id AND s.status = 'scheduled' AND s.start_time >= localtimestamp
+);
+
+CALL update_schedule();
+
+DO $$
+DECLARE
+    first_run bigint;
+BEGIN
+    -- Демонстрационные данные позволяют показать все три действия
+    ASSERT EXISTS (SELECT FROM schedule_log WHERE action = 'cancel'), 'Нет отмены сеансов';
+    ASSERT EXISTS (SELECT FROM schedule_log WHERE action = 'move_hall'), 'Нет переноса сеансов';
+    ASSERT EXISTS (SELECT FROM schedule_log WHERE action = 'add'), 'Нет добавления сеансов';
+    ASSERT NOT EXISTS (
+        SELECT FROM schedule_log l JOIN sessions s USING (session_id)
+        WHERE l.action = 'add' AND s.film_id IN (SELECT film_id FROM off_screen)
+    ), 'Добавлен сеанс фильма, который уже не в прокате';
+    -- Цена добавленного или перенесенного сеанса - как у сеансов этого зала в похожее время
+    ASSERT NOT EXISTS (
+        SELECT FROM schedule_log l JOIN sessions s USING (session_id)
+        WHERE l.action IN ('add', 'move_hall') AND s.base_price NOT BETWEEN (
+            SELECT min(s2.base_price) FROM sessions s2
+            WHERE s2.hall_id = s.hall_id AND s2.session_id <> s.session_id
+              AND abs(extract(EPOCH FROM s2.start_time::time - s.start_time::time)) <= 2 * 3600
+        ) AND (
+            SELECT max(s2.base_price) FROM sessions s2
+            WHERE s2.hall_id = s.hall_id AND s2.session_id <> s.session_id
+              AND abs(extract(EPOCH FROM s2.start_time::time - s.start_time::time)) <= 2 * 3600
+        )
+    ), 'Цена сеанса не соответствует залу и времени';
+    ASSERT NOT EXISTS (
+        SELECT FROM schedule_log l JOIN halls h ON h.hall_id = l.old_hall_id
+        JOIN halls h2 ON h2.hall_id = l.new_hall_id
+        WHERE l.action = 'move_hall' AND h.screen_type <> h2.screen_type
+    ), 'Сеанс перенесен в зал другого формата';
+
+    -- Повторный запуск ничего не меняет
+    SELECT count(*) INTO first_run FROM schedule_log;
+    CALL update_schedule();
+    ASSERT (SELECT count(*) FROM schedule_log) = first_run, 'Повторный запуск изменил расписание';
+END;
+$$;
 ROLLBACK;
 
 -- Контрольная задача. У меньшего зала выше цена, оба фильма помещаются в любой зал.

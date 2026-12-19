@@ -249,6 +249,37 @@ RETURNS BOOLEAN AS $$
     );
 $$ LANGUAGE sql SET search_path = cinemamax, pg_temp;
 
+-- Цена сеанса в зале на заданное время: средняя цена сеансов этого зала за 28 дней,
+-- начинавшихся не дальше 2 часов от нужного времени, в такой же день (будни или вечер
+-- пятницы и выходные). Если таких нет - средняя цена зала в близкое время, затем средняя
+-- цена зала. Округление до 10 руб. Используется при добавлении и при переносе сеанса.
+CREATE OR REPLACE FUNCTION session_price(
+    p_hall_id INTEGER,
+    p_start TIMESTAMP,
+    p_exclude_session INTEGER DEFAULT NULL
+)
+RETURNS NUMERIC AS $$
+    WITH candidates AS (
+        SELECT
+            s.base_price,
+            s.start_time >= localtimestamp - INTERVAL '28 days' AND s.start_time < localtimestamp
+            AND (extract(ISODOW FROM s.start_time) IN (6, 7)
+                 OR (extract(ISODOW FROM s.start_time) = 5 AND s.start_time::TIME >= '17:00'))
+              = (extract(ISODOW FROM p_start) IN (6, 7)
+                 OR (extract(ISODOW FROM p_start) = 5 AND p_start::TIME >= '17:00')) AS same_kind,
+            abs(extract(EPOCH FROM s.start_time::TIME - p_start::TIME)) <= 2 * 3600 AS near_time
+        FROM sessions s
+        WHERE s.hall_id = p_hall_id
+          AND s.session_id IS DISTINCT FROM p_exclude_session
+    )
+    SELECT round(coalesce(
+        avg(base_price) FILTER (WHERE same_kind AND near_time),
+        avg(base_price) FILTER (WHERE near_time),
+        avg(base_price)
+    ) / 10) * 10
+    FROM candidates;
+$$ LANGUAGE sql STABLE SET search_path = cinemamax, pg_temp;
+
 DROP PROCEDURE IF EXISTS update_schedule(NUMERIC, NUMERIC, INTEGER, INTEGER);
 DROP PROCEDURE IF EXISTS update_schedule(NUMERIC, NUMERIC, INTEGER, INTEGER, NUMERIC);
 
@@ -363,7 +394,7 @@ BEGIN
 
     -- Перенос сеансов в более подходящий зал
     FOR r IN
-        SELECT s.session_id, s.film_id, s.hall_id, s.start_time, f.title, f.duration_min,
+        SELECT s.session_id, s.film_id, s.hall_id, s.start_time, s.base_price, f.title, f.duration_min,
                h.seats_count, h.screen_type, fs.avg_load
           FROM sessions s
           JOIN films f           ON f.film_id = s.film_id
@@ -402,16 +433,24 @@ BEGIN
         END IF;
 
         IF v_hall_id IS NOT NULL THEN
-            UPDATE sessions SET hall_id = v_hall_id WHERE session_id = r.session_id;
+            -- В новом зале действует его цена для этого времени
+            v_price := coalesce(session_price(v_hall_id, r.start_time, r.session_id), r.base_price);
+
+            UPDATE sessions
+               SET hall_id = v_hall_id,
+                   base_price = v_price
+             WHERE session_id = r.session_id;
 
             INSERT INTO schedule_log (action, session_id, film_id, old_hall_id, new_hall_id, reason)
             VALUES ('move_hall', r.session_id, r.film_id, r.hall_id, v_hall_id,
-                    format('заполняемость за 7 дней %s%%', round(r.avg_load * 100, 1)));
+                    format('заполняемость за 7 дней %s%%, цена %s -> %s',
+                           round(r.avg_load * 100, 1), r.base_price, v_price));
 
-            RAISE NOTICE 'Сеанс % "%" (%) перенесен из зала % в зал %',
+            RAISE NOTICE 'Сеанс % "%" (%) перенесен из зала % в зал %, цена % -> %',
                 r.session_id, r.title, to_char(r.start_time, 'DD.MM HH24:MI'),
                 (SELECT hall_number FROM halls WHERE hall_id = r.hall_id),
-                (SELECT hall_number FROM halls WHERE hall_id = v_hall_id);
+                (SELECT hall_number FROM halls WHERE hall_id = v_hall_id),
+                r.base_price, v_price;
             v_moved := v_moved + 1;
         END IF;
     END LOOP;
@@ -460,29 +499,7 @@ BEGIN
 
             CONTINUE WHEN v_hall_id IS NULL;
 
-            SELECT round(avg(s.base_price) / 10) * 10 INTO v_price
-              FROM sessions s
-             WHERE s.hall_id = v_hall_id
-               AND s.start_time >= v_now - INTERVAL '28 days'
-               AND s.start_time < v_now
-               AND abs(extract(EPOCH FROM s.start_time::TIME - v_start::TIME)) <= 2 * 3600
-               AND (extract(ISODOW FROM s.start_time) IN (6, 7)
-                    OR (extract(ISODOW FROM s.start_time) = 5 AND s.start_time::TIME >= '17:00'))
-                 = (extract(ISODOW FROM v_start) IN (6, 7)
-                    OR (extract(ISODOW FROM v_start) = 5 AND v_start::TIME >= '17:00'));
-
-            IF v_price IS NULL THEN
-                SELECT round(avg(s.base_price) / 10) * 10 INTO v_price
-                  FROM sessions s
-                 WHERE s.hall_id = v_hall_id
-                   AND abs(extract(EPOCH FROM s.start_time::TIME - v_start::TIME)) <= 2 * 3600;
-            END IF;
-
-            IF v_price IS NULL THEN
-                SELECT round(avg(s.base_price) / 10) * 10 INTO v_price
-                  FROM sessions s
-                 WHERE s.hall_id = v_hall_id;
-            END IF;
+            v_price := session_price(v_hall_id, v_start);
 
             CONTINUE WHEN v_price IS NULL;
 

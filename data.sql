@@ -38,12 +38,14 @@ INSERT INTO tmp_hall_params VALUES
     (6, 6, 10, 'standard', 'Dolby Digital 5.1', 280, 1.0),
     (7, 4, 8, 'standard', 'Dolby Digital 5.1', 260, 1.0);
 
-INSERT INTO halls (hall_number, seats_count, screen_type, sound_system)
+-- Малый зал 7 работает только по вечерам: открывается в 16:00
+INSERT INTO halls (hall_number, seats_count, screen_type, sound_system, opens_at)
 SELECT
     hall_number,
     rows_count * seats_in_row AS seats_count,
     screen_type,
-    sound_system
+    sound_system,
+    CASE WHEN hall_number = 7 THEN TIME '16:00' ELSE TIME '00:00' END AS opens_at
 FROM tmp_hall_params
 ORDER BY hall_number;
 
@@ -235,11 +237,30 @@ SELECT
 FROM picked
 ORDER BY start_time, hall_id;
 
--- Для демонстрации отмены оставляем два показа малопопулярного фильма в один день.
+-- Демонстрационные ситуации для update_schedule. На последние два дня билеты не продаются
+-- (см. генерацию билетов), поэтому эти сеансы можно отменить или перенести.
+-- 1) Отмена и перенос в меньший зал: два показа малопопулярного фильма в один день в зале 3
+--    (100 мест). Второй показ отменяется, а для первого освобождаем малый зал 7 (32 места).
 UPDATE sessions
 SET film_id = (SELECT film_id FROM films WHERE title = 'Последний рубеж')
 WHERE hall_id = (SELECT hall_id FROM halls WHERE hall_number = 3)
   AND start_time::date = current_date + 7 AND start_time::time IN ('19:30', '22:40');
+
+DELETE FROM sessions
+WHERE hall_id = (SELECT hall_id FROM halls WHERE hall_number = 7)
+  AND start_time = current_date + 7 + TIME '19:30';
+
+-- 2) Перенос в больший зал: в 19:30 освобождаем зал 3 (100 мест), а в зале 6 (60 мест)
+--    в это время ставим фильм с высоким спросом. Если по продажам он окажется популярным,
+--    процедура перенесет его в зал 3; иначе туда переедет другой популярный сеанс.
+UPDATE sessions
+SET film_id = (SELECT film_id FROM films WHERE title = 'Звездный десант: Возвращение')
+WHERE hall_id = (SELECT hall_id FROM halls WHERE hall_number = 6)
+  AND start_time = current_date + 6 + TIME '19:30';
+
+DELETE FROM sessions
+WHERE hall_id = (SELECT hall_id FROM halls WHERE hall_number = 3)
+  AND start_time = current_date + 6 + TIME '19:30';
 
 -- Несколько прошедших сеансов были отменены (технические причины)
 UPDATE sessions
